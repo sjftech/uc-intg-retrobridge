@@ -1,0 +1,25 @@
+{
+  "driver_id": "retrobridge_rt4k",
+  "version": "0.1.0",
+  "min_core_api": "0.20.0",
+  "name": { "en": "RetroTINK-4K (Retro-Bridge)" },
+  "description": { "en": "Control RetroTINK-4K Pro and CE scalers over Wi-Fi with Retro-Bridge" },
+  "icon": "uc:tv",
+  "developer": { "name": "sjftech", "url": "https://github.com/sjftech" },
+  "setup_data_schema": {
+    "title": { "en": "Retro-Bridge Setup" },
+    "settings": [
+      {
+        "id": "info",
+        "label": { "en": "Before you start" },
+        "field": {
+          "label": {
+            "value": {
+              "en": "Each RetroTINK-4K needs its own Retro-Bridge, already connected to your Wi-Fi. Have their IP addresses ready. A fixed IP address (DHCP reservation) for each one is recommended."
+            }
+          }
+        }
+      }
+    ]
+  }
+}
