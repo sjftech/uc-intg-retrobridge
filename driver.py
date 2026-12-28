@@ -1,9 +1,9 @@
 """
 RetroTINK-4K integration driver for Unfolded Circle Remotes, via Retro-Bridge.
 
-Entities for each RT4K (Pro and CE): a remote, a profile list and three sensors.
-Shared: a button for each console, a list of all consoles, and the Games Care RGB
-Switch. Everything is controlled directly over the network, without Home Assistant.
+Entities for each RT4K (Pro and CE): a remote and a profile list. Shared: a list of
+consoles, which selects the SCART input and loads the profile tied to it.
+Optional: the Games Care RGB Switch by itself, and sensors. Everything is controlled directly over the network, without Home Assistant.
 """
 
 import asyncio
@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import ucapi
-from ucapi import button, media_player, remote, select, sensor, ui
+from ucapi import media_player, remote, select, sensor, ui
 
 import config
 import scart
@@ -64,6 +64,7 @@ SENSORS = {"status": "Status", "profile": "Profile", "input": "Input"}
 SCENES_ID = "consoles"
 SCART_ID = "scart_switch"
 BACK = "[Back]"
+OFF = "Off"
 
 loop = asyncio.new_event_loop()
 api = ucapi.IntegrationAPI(loop)
@@ -73,6 +74,7 @@ _devices: dict[str, Device] = {}
 _denon = Denon()
 _switch: scart.Switch | None = None
 _polling = True
+_chosen = ""  # The last choice made in the Consoles list.
 _background: set[asyncio.Task] = set()
 _sent: dict[str, dict[str, Any]] = {}  # What the Remote was last told, per entity.
 
@@ -119,20 +121,12 @@ async def apply_config(new: Config) -> None:
     for device_id in _devices:
         for entity in _device_entities(device_id, DEVICES[device_id]):
             wanted[entity.id] = entity
-    for name, scene in new.scene_names().items():
-        wanted[_button_id(scene)] = ucapi.Button(
-            _button_id(scene), {"en": name}, cmd_handler=_on_scene_button
-        )
-    if new.active_scenes():
+    if new.choices():
         wanted[SCENES_ID] = _create_select(SCENES_ID, "RetroTINK Consoles", _on_scene_select)
-
-    if _switch:
+    if _switch and new.extras:
         wanted[SCART_ID] = _create_switch()
 
     present = {e["entity_id"] for e in api.available_entities.get_all()}
-    for entity_id in present & wanted.keys():
-        if api.available_entities.get(entity_id).name != wanted[entity_id].name:
-            api.available_entities.update(wanted[entity_id])
     for entity_id in present - wanted.keys():
         api.available_entities.remove(entity_id)
         api.configured_entities.remove(entity_id)
@@ -141,12 +135,11 @@ async def apply_config(new: Config) -> None:
         api.available_entities.add(wanted[entity_id])
     for device_id, device in _devices.items():
         _publish_device(device_id, device)
-    _publish_scenes()
     _publish_switch()
 
 
 def _device_entities(device_id: str, name: str) -> list[ucapi.Entity]:
-    return [
+    entities: list[ucapi.Entity] = [
         ucapi.Remote(
             device_id,
             {"en": name},
@@ -159,7 +152,9 @@ def _device_entities(device_id: str, name: str) -> list[ucapi.Entity]:
             cmd_handler=_on_remote,
         ),
         _create_select(f"{device_id}_profiles", f"{name} Profiles", _on_profile_select),
-        *(
+    ]
+    if _config.extras:
+        entities += [
             ucapi.Sensor(
                 f"{device_id}_{key}",
                 {"en": f"{name} {label}"},
@@ -171,8 +166,8 @@ def _device_entities(device_id: str, name: str) -> list[ucapi.Entity]:
                 device_class=sensor.DeviceClasses.CUSTOM,
             )
             for key, label in SENSORS.items()
-        ),
-    ]
+        ]
+    return entities
 
 
 def _create_select(entity_id: str, name: str, handler) -> ucapi.Select:
@@ -208,10 +203,6 @@ def _create_switch() -> ucapi.MediaPlayer:
     )
 
 
-def _button_id(scene: Scene) -> str:
-    return f"console_{scene.id}"
-
-
 def _send(entity_id: str, attributes: dict[str, Any]) -> None:
     """Update an entity, telling the Remote only about changes."""
     if _sent.get(entity_id) == attributes:
@@ -242,11 +233,11 @@ def _publish_device(device_id: str, device: Device) -> None:
             select.Attributes.OPTIONS: list(_profile_options(device)),
             select.Attributes.CURRENT_OPTION: profile_name(shown),
         })
-    _publish_scenes()
     _publish_switch()
 
 
 def _publish_switch() -> None:
+    _publish_scenes()
     if not _switch:
         return
     names, port = _config.source_names(), _switch.port
@@ -266,6 +257,9 @@ def _publish_switch() -> None:
 
 def _on_external_input(port: int) -> None:
     """The switch changed by itself, e.g. because a console was turned on."""
+    global _chosen
+    _chosen = ""
+    _publish_scenes()
     scene = _config.scene_for(port) if _config.follow_switch else None
     device = _devices.get(scene.device) if scene else None
     if device and device.awake and device.profile != scene.profile:
@@ -291,16 +285,38 @@ def _on_titles(titles: tuple[str, ...]) -> None:
 
 
 def _publish_scenes() -> None:
-    current = ""
-    names = _config.scene_names()
-    for name, scene in names.items():
-        device = _devices.get(scene.device)
-        if device and device.awake and device.profile == scene.profile:
-            current = current or name
+    choices = _config.choices()
     _send(SCENES_ID, {
-        select.Attributes.OPTIONS: list(names),
-        select.Attributes.CURRENT_OPTION: current,
+        select.Attributes.OPTIONS: [*choices, OFF] if _switch else list(choices),
+        select.Attributes.CURRENT_OPTION: _current_choice(choices),
     })
+
+
+def _current_choice(choices: dict[str, tuple[int, Scene | None]]) -> str:
+    port = _switch.port if _switch else None
+
+    def loaded(scene: Scene | None) -> bool:
+        device = _devices.get(scene.device) if scene else None
+        return bool(device and device.awake and device.profile == scene.profile)
+
+    # Two RetroTINKs can each have a console loaded, so the last choice counts,
+    # for as long as it's still true.
+    if _chosen == OFF and port == scart.AUTO:
+        return OFF
+    chosen_port, chosen_scene = choices.get(_chosen, (0, None))
+    if loaded(chosen_scene) and (not chosen_port or port in (chosen_port, None)):
+        return _chosen
+    # Otherwise, best first: input and profile, a console off the switch, just the input.
+    for matches in (
+        lambda p, s: p and p == port and loaded(s),
+        lambda p, s: not p and loaded(s),
+        lambda p, s: p and p == port,
+        lambda p, s: port is None and loaded(s),
+    ):
+        for name, (choice_port, scene) in choices.items():
+            if matches(choice_port, scene):
+                return name
+    return OFF if port == scart.AUTO else ""
 
 
 def _profile_options(device: Device) -> dict[str, tuple[str, str]]:
@@ -472,6 +488,11 @@ async def _on_switch(
                 return await _run_scene(scene)
         case _:
             return ucapi.StatusCodes.BAD_REQUEST
+    return await _select_input(port)
+
+
+async def _select_input(port: int) -> ucapi.StatusCodes:
+    """Change only the switch."""
     # Retries can take a while: carry on in the background rather than block.
     task = asyncio.create_task(_switch.select(port))
     _background.add(task)
@@ -488,22 +509,23 @@ def _switch_done(task: asyncio.Task) -> None:
         _LOG.error("%s", task.exception())
 
 
-async def _on_scene_button(
-    entity: ucapi.Button, cmd_id: str, params: dict[str, Any] | None, **_: Any
-) -> ucapi.StatusCodes:
-    if cmd_id != button.Commands.PUSH:
-        return ucapi.StatusCodes.BAD_REQUEST
-    return await _run_scene(
-        next((s for s in _config.active_scenes() if _button_id(s) == entity.id), None)
-    )
-
-
 async def _on_scene_select(
     entity: ucapi.Select, cmd_id: str, params: dict[str, Any] | None, **_: Any
 ) -> ucapi.StatusCodes:
-    scenes = _config.scene_names()
-    current = entity.attributes.get(select.Attributes.CURRENT_OPTION, "")
-    return await _run_scene(scenes.get(_pick(list(scenes), current, cmd_id, params or {})))
+    global _chosen
+    choices = _config.choices()
+    # Next and previous step through the consoles, not Off.
+    choice = _pick(list(choices), _current_choice(choices), cmd_id, params or {})
+    if choice in choices or choice == OFF:
+        _chosen = choice
+    if choice == OFF and choice not in choices and _switch:
+        return await _select_input(scart.AUTO)
+    port, scene = choices.get(choice, (0, None))
+    if scene:
+        return await _run_scene(scene)
+    if port and _switch:
+        return await _select_input(port)
+    return ucapi.StatusCodes.BAD_REQUEST
 
 
 # ---------------------------------------------------------------------------

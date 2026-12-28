@@ -5,28 +5,21 @@ Controls the RetroTINK-4K Pro and CE through
 Care RGB Switch and the mute of a Denon receiver. The Remote talks straight to
 each device over the network. Home Assistant isn't needed.
 
-> **Status:** basic control works on a real RetroTINK-4K. Everything added in
-> 0.2.0 and 0.3.0 has so far only been tested against simulated devices.
+> **Status:** basic control works on a real RetroTINK-4K. Everything added since
+> is also tested against simulated devices.
 
 ## What you get
 
-For each RetroTINK:
-
 | Entity | Purpose |
 |---|---|
-| Remote | Power, every button of the RetroTINK's own remote, and the profile buttons below |
-| Profiles | A list of the profiles in one folder of the SD card |
-| Status | Ready, Asleep, Starting up, In use by another app, RetroTINK not connected, or Retro-Bridge offline |
-| Profile | The loaded profile |
-| Input | The selected input |
+| RetroTINK Consoles | One list for everything: choosing a console wakes the RetroTINK, selects the SCART input and loads the profile. `Off` puts the switch in Auto |
+| Remote, per RetroTINK | Power, every button of its own remote, and the profile buttons below |
+| Profiles, per RetroTINK | A list of the profiles in one folder of the SD card |
 
-Shared:
+Most activities only need the first two.
 
-| Entity | Purpose |
-|---|---|
-| Games Care RGB Switch | Selects the SCART input **and** loads the profile tied to it |
-| A button per console | The same in one tap |
-| RetroTINK Consoles | The same consoles as a list, showing the current one |
+"Offer separate switch and status entities" in setup adds the Games Care RGB Switch
+as a media player, and sensors for each RetroTINK's status, profile and input.
 
 ## Requirements
 
@@ -43,8 +36,8 @@ GitHub Actions builds the package for the Remote. Run **Build and Release** from
 the Actions tab, or push a tag to create a release:
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 An artifact downloaded from the Actions tab is a `.zip`. Extract it and upload
@@ -75,7 +68,9 @@ With "When the switch changes by itself" on, turning on a console with the switc
 in Auto loads its profile too. That needs the Remote to be awake, the RetroTINK to
 be on, and switch firmware that reports the active input.
 
-A console that isn't on the SCART switch can still have a button for its profile.
+The Consoles list leaves out inputs that have neither a name nor a profile. An input
+with only a name can still be chosen, and just switches. A console that isn't on the
+SCART switch can be added too.
 
 ### Muting
 

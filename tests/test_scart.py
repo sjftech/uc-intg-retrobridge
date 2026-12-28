@@ -145,3 +145,7 @@ def test_source_names():
     config.port_titles = ["MD", "", "", "SNES"]
     assert config.source_names()[:4] == ["MD", "Saturn", "Saturn (3)", "SNES"]
     assert list(config.scene_names()) == ["MD", "MD (2)"]
+    config.port_titles = []
+    assert list(config.choices()) == ["Mega Drive", "Saturn", "Saturn (3)", "Mega Drive (2)"]
+    assert len(Config(scart_host="s").choices()) == 8  # Nothing named yet: offer them all.
+    assert Config().choices() == {}

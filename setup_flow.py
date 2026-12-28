@@ -110,6 +110,11 @@ class SetupFlow:
             "folder": "Choose the favourites folder",
             **({"names": "Name the SCART inputs"} if self._can_name() else {}),
             "connections": "Change addresses and muting",
+            "extras": (
+                "Hide the switch and status entities"
+                if self._config.extras
+                else "Offer separate switch and status entities"
+            ),
         }
         summary = "None yet"
         if scenes:
@@ -141,6 +146,15 @@ class SetupFlow:
                 )
             case "names" if self._can_name():
                 return self._names()
+            case "extras":
+                new = copy.deepcopy(self._config)
+                new.extras = not new.extras
+                await self._save(new)
+                return self._menu(
+                    "The switch and status entities are available."
+                    if new.extras
+                    else "The switch and status entities are hidden."
+                )
             case "connections":
                 return self._connections(self._config)
         self._next = None
@@ -371,7 +385,6 @@ class SetupFlow:
         new = copy.deepcopy(self._config)
         old = [s for s in new.scenes if s.port == self._port]
         new.scenes = [s for s in new.scenes if s.port != self._port]
-        # Keeping the ID keeps the button on the Remote's pages.
         new.scenes.append(
             Scene(
                 id=old[0].id if old else uuid.uuid4().hex[:8],

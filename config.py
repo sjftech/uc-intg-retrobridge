@@ -33,6 +33,7 @@ class Config:
     scart_ports: int = 8
     port_titles: list[str] = field(default_factory=list)  # As last read from the switch.
     port_names: dict[str, str] = field(default_factory=dict)  # For a switch without titles.
+    extras: bool = False  # Also offer the switch and the sensors as entities.
     follow_switch: bool = True  # Load the profile when the switch changes by itself.
     denon_host: str = ""
     mute_s: int = 2
@@ -80,6 +81,24 @@ class Config:
             names[name] = scene
         return names
 
+    def choices(self) -> dict[str, tuple[int, Scene | None]]:
+        """Everything in the Consoles list: name -> (SCART input, console)."""
+        choices: dict[str, tuple[int, Scene | None]] = {}
+        if self.scart_host:
+            inputs = {
+                name: (port, self.scene_for(port))
+                for port, name in enumerate(self.source_names(), 1)
+            }
+            # Leave out inputs that nobody has named or tied to a profile.
+            choices = {
+                name: (port, scene)
+                for name, (port, scene) in inputs.items()
+                if scene or name != f"Input {port}"
+            } or inputs
+        for name, scene in self.scene_names().items():
+            choices.setdefault(name, (scene.port, scene))
+        return choices
+
 
 def _path() -> Path:
     return Path(os.environ.get("UC_CONFIG_HOME") or Path.home()) / CONFIG_FILE
@@ -90,6 +109,8 @@ def load() -> Config:
         data = json.loads(_path().read_text(encoding="utf-8"))
         if "hosts" not in data:  # Version 0.1.0 stored only the addresses.
             data = {"hosts": data}
+        # Up to 0.3.0 they were always there, and may be in use.
+        data.setdefault("extras", True)
         known = {f.name for f in fields(Config)}
         config = Config(**{k: v for k, v in data.items() if k in known})
         config.hosts = {k: v for k, v in config.hosts.items() if k in DEVICES and v}
