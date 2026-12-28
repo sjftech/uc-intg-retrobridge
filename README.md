@@ -1,12 +1,12 @@
-# uc-intg-retrobridge
+# RetroTINK for Unfolded Circle Remotes
 
-Unfolded Circle Remote integration for the RetroTINK-4K Pro and CE, using
-[Retro-Bridge](https://github.com/SolidPIPe/retro-bridge). The Remote talks
-straight to each Retro-Bridge over Wi-Fi. Home Assistant isn't needed.
+Controls the RetroTINK-4K Pro and CE through
+[Retro-Bridge](https://github.com/SolidPIPe/retro-bridge), and optionally a Games
+Care RGB Switch and the mute of a Denon receiver. The Remote talks straight to
+each device over the network. Home Assistant isn't needed.
 
-> **Status:** basic control works on a real RetroTINK-4K. Consoles, the profile
-> list and the sensors (new in 0.2.0) have so far only been tested against a
-> simulated Retro-Bridge and RetroTINK.
+> **Status:** basic control works on a real RetroTINK-4K. Everything added in
+> 0.2.0 and 0.3.0 has so far only been tested against simulated devices.
 
 ## What you get
 
@@ -14,7 +14,7 @@ For each RetroTINK:
 
 | Entity | Purpose |
 |---|---|
-| Remote | Power and every button of the RetroTINK's own remote |
+| Remote | Power, every button of the RetroTINK's own remote, and the profile buttons below |
 | Profiles | A list of the profiles in one folder of the SD card |
 | Status | Ready, Asleep, Starting up, In use by another app, RetroTINK not connected, or Retro-Bridge offline |
 | Profile | The loaded profile |
@@ -24,7 +24,8 @@ Shared:
 
 | Entity | Purpose |
 |---|---|
-| A button per console | One tap wakes the RetroTINK, selects the SCART input and loads the profile |
+| Games Care RGB Switch | Selects the SCART input **and** loads the profile tied to it |
+| A button per console | The same in one tap |
 | RetroTINK Consoles | The same consoles as a list, showing the current one |
 
 ## Requirements
@@ -32,7 +33,8 @@ Shared:
 - Retro-Bridge firmware 1.02 or later
 - One Retro-Bridge per RetroTINK-4K, already on your Wi-Fi
 - RetroTINK-4K firmware 1.80 or later for profiles and consoles
-- Optional: a Games Care RGB Switch, to change SCART input with the profile
+- Optional: a Games Care RGB Switch on your network
+- Optional: a Denon or Marantz network receiver from 2016 or later (HTTP on port 8080)
 - A fixed IP address (DHCP reservation) for each one is recommended
 
 ## Building
@@ -41,8 +43,8 @@ GitHub Actions builds the package for the Remote. Run **Build and Release** from
 the Actions tab, or push a tag to create a release:
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 An artifact downloaded from the Actions tab is a `.zip`. Extract it and upload
@@ -51,20 +53,36 @@ the `.tar.gz` inside.
 ## Installation and setup
 
 1. Upload the `.tar.gz` on the integrations page of the Remote's web configurator.
-2. Start setup and enter the IP address for the Pro, the CE, or both, and for the
-   Games Care RGB Switch if you have one. Leave the others blank.
-3. From the menu, add your consoles and choose a favourites folder, or finish.
+2. Start setup and enter the IP addresses of the devices you have. Leave the
+   others blank.
+3. From the menu, tie profiles to inputs and choose a favourites folder, or finish.
 4. Add the entities you want.
 
-Run setup again at any time to add or remove consoles or change an address. Each
-step is saved straight away. On a phone, type a space after anything you enter:
-the setup page can otherwise lose the last part.
+Run setup again at any time. Each step is saved straight away. On a phone, type a
+space after anything you enter: the setup page can otherwise lose the last part.
 
-### Consoles
+### Tying a profile to an input
 
-A console is a profile plus, optionally, a SCART input. Pick the profile by
-browsing the SD card, so the RetroTINK has to be on. Then put its button on an
-activity page or in an activity's start sequence.
+Choose an input, then browse the SD card for its profile. The RetroTINK has to be
+on for that. From then on, selecting the input wakes the RetroTINK, switches over
+and loads the profile.
+
+Names come from the titles set in the switch's own web page, and follow if you
+change them there. If the switch's firmware doesn't report titles, setup offers to
+name the inputs instead.
+
+With "When the switch changes by itself" on, turning on a console with the switch
+in Auto loads its profile too. That needs the Remote to be awake, the RetroTINK to
+be on, and switch firmware that reports the active input.
+
+A console that isn't on the SCART switch can still have a button for its profile.
+
+### Muting
+
+The Denon is muted while the SCART input changes or a profile loads (from the
+list, a console, or PROF1 to PROF12), then unmuted after the time you choose. It
+is left alone if it's off or was already muted. When the switch changes by itself,
+the mute can only cover the profile load, as the input has already changed.
 
 ### Profile list
 
@@ -88,9 +106,10 @@ integration with separate entities, but the command names are the same.
 - **State** is read every 15 seconds while the Remote is awake, and 2 seconds
   after a button press, so it also follows the RetroTINK's own remote.
 - **SCART input** is tried up to 3 times. If the switch doesn't respond, the
-  profile still loads and the Remote shows an error. A separate
-  [uc-intg-gamescarergb](https://github.com/sjftech/uc-intg-gamescarergb)
-  integration won't notice the change.
+  profile still loads and the Remote shows an error. This replaces
+  [uc-intg-gamescarergb](https://github.com/sjftech/uc-intg-gamescarergb).
+- **Switch on, off and toggle** only change the switch, not the profile. Off is
+  its Auto mode.
 - **Button presses** wait for the RetroTINK's acknowledgement and are never
   sent twice.
 - **Busy bridge:** if another app is transferring a file, a command is retried
@@ -103,6 +122,9 @@ integration with separate entities, but the command names are the same.
 | POWER_ON, `on` | Retro-Bridge wake |
 | POWER_OFF, `off` | `remote pwr`, only if awake |
 | `toggle` | Whichever of those applies |
+| PROFILE_NEXT, PROFILE_PREVIOUS | The next or previous profile in the open folder. On channel up and down by default |
+| PROFILE_COMPARE | Swaps between the last two profiles |
+| PROFILE_RELOAD | Loads the current profile again, undoing any changes |
 | MENU, UP, DOWN, LEFT, RIGHT, OK, BACK | `remote menu` etc. |
 | PROF, PROF1–PROF12 | `remote prof1` etc. |
 | RES4K, RES1080P, RES1440P, RES480P, RES1–RES4 | `remote res4k` etc. |
@@ -123,14 +145,15 @@ pytest
 | `retrobridge.py` | Retro-Bridge HTTP client |
 | `device.py` | Command queue, state and profiles for one RetroTINK |
 | `scart.py` | Games Care RGB Switch |
+| `denon.py` | Muting the receiver |
 | `driver.py` | Entities and their commands |
 | `setup_flow.py` | Setup screens |
 | `config.py` | Saved settings |
-| `tests/fake_bridge.py` | Simulated Retro-Bridge, RetroTINK and SCART switch |
+| `tests/fake_bridge.py` | Simulated devices |
 
 Set `LOG_LEVEL=DEBUG` for more logging.
 
 ## Security
 
-Retro-Bridge has no password or encryption, so anyone on your network can
-control it. Don't expose it to the internet.
+None of these devices ask for a password, so anyone on your network can control
+them. Don't expose them to the internet.

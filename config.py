@@ -3,7 +3,7 @@
 import json
 import logging
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 _LOG = logging.getLogger(__name__)
@@ -16,13 +16,13 @@ DEVICES = {"rt4k_pro": "RetroTINK-4K Pro", "rt4k_ce": "RetroTINK-4K CE"}
 
 @dataclass
 class Scene:
-    """One console: a profile and, optionally, a SCART input."""
+    """One console: a profile tied to a SCART input, or on its own."""
 
     id: str
-    name: str
+    name: str  # Only used if the SCART switch has no title for the input.
     device: str
     profile: str  # Relative to /profile on the SD card.
-    port: int = 0  # 0: leave the SCART switch alone.
+    port: int = 0  # 0: not on the SCART switch.
 
 
 @dataclass
@@ -31,6 +31,11 @@ class Config:
     folders: dict[str, str] = field(default_factory=dict)  # Favourites, per device.
     scart_host: str = ""
     scart_ports: int = 8
+    port_titles: list[str] = field(default_factory=list)  # As last read from the switch.
+    port_names: dict[str, str] = field(default_factory=dict)  # For a switch without titles.
+    follow_switch: bool = True  # Load the profile when the switch changes by itself.
+    denon_host: str = ""
+    mute_s: int = 2
     scenes: list[Scene] = field(default_factory=list)
 
     def save(self) -> None:
@@ -42,6 +47,39 @@ class Config:
     def active_scenes(self) -> list[Scene]:
         return [scene for scene in self.scenes if scene.device in self.hosts]
 
+    def scene_for(self, port: int) -> Scene | None:
+        """The console tied to a SCART input."""
+        return next((s for s in self.active_scenes() if port and s.port == port), None)
+
+    def source_names(self) -> list[str]:
+        """Names of the SCART inputs, by preference the switch's own titles."""
+        titles = dict(enumerate(self.port_titles, 1))
+        names: list[str] = []
+        for port in range(1, self.scart_ports + 1):
+            scene = self.scene_for(port)
+            name = (
+                titles.get(port)
+                or self.port_names.get(str(port))
+                or (scene.name if scene else "")
+                or f"Input {port}"
+            )
+            # The Remote selects by name, so each has to be different.
+            names.append(f"{name} ({port})" if name in names else name)
+        return names
+
+    def scene_names(self) -> dict[str, Scene]:
+        """Consoles by the name shown on the Remote."""
+        sources = self.source_names()
+        names: dict[str, Scene] = {}
+        for scene in self.active_scenes():
+            known = self.scart_host and 0 < scene.port <= len(sources)
+            base = name = sources[scene.port - 1] if known else scene.name
+            count = 2
+            while name in names:
+                name, count = f"{base} ({count})", count + 1
+            names[name] = scene
+        return names
+
 
 def _path() -> Path:
     return Path(os.environ.get("UC_CONFIG_HOME") or Path.home()) / CONFIG_FILE
@@ -52,7 +90,8 @@ def load() -> Config:
         data = json.loads(_path().read_text(encoding="utf-8"))
         if "hosts" not in data:  # Version 0.1.0 stored only the addresses.
             data = {"hosts": data}
-        config = Config(**data)
+        known = {f.name for f in fields(Config)}
+        config = Config(**{k: v for k, v in data.items() if k in known})
         config.hosts = {k: v for k, v in config.hosts.items() if k in DEVICES and v}
         config.scenes = [Scene(**scene) for scene in config.scenes]
         return config

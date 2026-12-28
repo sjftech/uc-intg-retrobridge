@@ -2,26 +2,36 @@
 RetroTINK-4K integration driver for Unfolded Circle Remotes, via Retro-Bridge.
 
 Entities for each RT4K (Pro and CE): a remote, a profile list and three sensors.
-Shared: a button for each console, and a list of all consoles. Commands go
-straight to the Retro-Bridge over Wi-Fi. Home Assistant is not involved.
+Shared: a button for each console, a list of all consoles, and the Games Care RGB
+Switch. Everything is controlled directly over the network, without Home Assistant.
 """
 
 import asyncio
+import copy
 import functools
 import logging
 import os
+import signal
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import ucapi
-from ucapi import button, remote, select, sensor, ui
+from ucapi import button, media_player, remote, select, sensor, ui
 
 import config
 import scart
 from config import DEVICES, Config, Scene
-from device import CommandRefused, Device, QueueFull, parent, profile_name
+from denon import Denon
+from device import (
+    RESPONSE_WAIT_S,
+    CommandRefused,
+    Device,
+    QueueFull,
+    parent,
+    profile_name,
+)
 from retrobridge import BridgeBusy, BridgeError, NoReply, RetroBridge
 from setup_flow import SetupFlow
 
@@ -35,7 +45,8 @@ _KEYS = (
     "res480p res1 res2 res3 res4 aux1 aux2 aux3 aux4 aux5 aux6 aux7 aux8"
 ).split()
 COMMAND_MAP: dict[str, str] = {key.upper(): f"remote {key}" for key in _KEYS}
-SIMPLE_COMMANDS = ["POWER_ON", "POWER_OFF", *COMMAND_MAP]
+PROFILE_COMMANDS = ["PROFILE_NEXT", "PROFILE_PREVIOUS", "PROFILE_COMPARE", "PROFILE_RELOAD"]
+SIMPLE_COMMANDS = ["POWER_ON", "POWER_OFF", *PROFILE_COMMANDS, *COMMAND_MAP]
 
 BUTTONS = {
     ui.Buttons.DPAD_UP: "UP",
@@ -45,10 +56,13 @@ BUTTONS = {
     ui.Buttons.DPAD_MIDDLE: "OK",
     ui.Buttons.BACK: "BACK",
     ui.Buttons.HOME: "MENU",
+    ui.Buttons.CHANNEL_UP: "PROFILE_NEXT",
+    ui.Buttons.CHANNEL_DOWN: "PROFILE_PREVIOUS",
 }
 
 SENSORS = {"status": "Status", "profile": "Profile", "input": "Input"}
 SCENES_ID = "consoles"
+SCART_ID = "scart_switch"
 BACK = "[Back]"
 
 loop = asyncio.new_event_loop()
@@ -56,6 +70,10 @@ api = ucapi.IntegrationAPI(loop)
 
 _config = Config()
 _devices: dict[str, Device] = {}
+_denon = Denon()
+_switch: scart.Switch | None = None
+_polling = True
+_background: set[asyncio.Task] = set()
 _sent: dict[str, dict[str, Any]] = {}  # What the Remote was last told, per entity.
 
 
@@ -65,17 +83,31 @@ _sent: dict[str, dict[str, Any]] = {}  # What the Remote was last told, per enti
 
 async def apply_config(new: Config) -> None:
     """Make the running devices and entities match the settings."""
-    global _config
+    global _config, _denon, _switch
     old, _config = _config, new
+    if (new.denon_host, new.mute_s) != (_denon.host, _denon.hold_s):
+        await _denon.close()
+        _denon = Denon(new.denon_host, new.mute_s)
+    if _switch and _switch.host != new.scart_host:
+        await _switch.close()
+        _switch = None
+    if new.scart_host and not _switch:
+        _switch = scart.Switch(
+            new.scart_host, lambda: _denon.quiet(),
+            _publish_switch, _on_external_input, _on_titles,
+        )
+        _switch.set_polling(_polling)
     for device_id in DEVICES:
         host = new.hosts.get(device_id)
         if device_id in _devices and host != old.hosts.get(device_id):
             await _devices.pop(device_id).close()
         if host and device_id not in _devices:
             _devices[device_id] = Device(
-                RetroBridge(host), functools.partial(_publish_device, device_id)
+                RetroBridge(host),
+                functools.partial(_publish_device, device_id),
+                lambda: _denon.quiet(),  # Whichever is current by then.
             )
-            _devices[device_id].set_polling(True)
+            _devices[device_id].set_polling(_polling)
         if host:
             device, folder = _devices[device_id], new.folders.get(device_id, "")
             if device.start_folder != folder:
@@ -87,14 +119,20 @@ async def apply_config(new: Config) -> None:
     for device_id in _devices:
         for entity in _device_entities(device_id, DEVICES[device_id]):
             wanted[entity.id] = entity
-    for scene in new.active_scenes():
+    for name, scene in new.scene_names().items():
         wanted[_button_id(scene)] = ucapi.Button(
-            _button_id(scene), {"en": scene.name}, cmd_handler=_on_scene_button
+            _button_id(scene), {"en": name}, cmd_handler=_on_scene_button
         )
     if new.active_scenes():
         wanted[SCENES_ID] = _create_select(SCENES_ID, "RetroTINK Consoles", _on_scene_select)
 
+    if _switch:
+        wanted[SCART_ID] = _create_switch()
+
     present = {e["entity_id"] for e in api.available_entities.get_all()}
+    for entity_id in present & wanted.keys():
+        if api.available_entities.get(entity_id).name != wanted[entity_id].name:
+            api.available_entities.update(wanted[entity_id])
     for entity_id in present - wanted.keys():
         api.available_entities.remove(entity_id)
         api.configured_entities.remove(entity_id)
@@ -103,6 +141,8 @@ async def apply_config(new: Config) -> None:
         api.available_entities.add(wanted[entity_id])
     for device_id, device in _devices.items():
         _publish_device(device_id, device)
+    _publish_scenes()
+    _publish_switch()
 
 
 def _device_entities(device_id: str, name: str) -> list[ucapi.Entity]:
@@ -148,6 +188,26 @@ def _create_select(entity_id: str, name: str, handler) -> ucapi.Select:
     )
 
 
+def _create_switch() -> ucapi.MediaPlayer:
+    return ucapi.MediaPlayer(
+        SCART_ID,
+        {"en": "Games Care RGB Switch"},
+        [
+            media_player.Features.ON_OFF,
+            media_player.Features.TOGGLE,
+            media_player.Features.SELECT_SOURCE,
+            media_player.Features.MEDIA_TITLE,
+            media_player.Features.MEDIA_ARTIST,
+        ],
+        {
+            media_player.Attributes.STATE: media_player.States.UNKNOWN,
+            media_player.Attributes.SOURCE: "",
+            media_player.Attributes.SOURCE_LIST: [],
+        },
+        cmd_handler=_on_switch,
+    )
+
+
 def _button_id(scene: Scene) -> str:
     return f"console_{scene.id}"
 
@@ -183,16 +243,62 @@ def _publish_device(device_id: str, device: Device) -> None:
             select.Attributes.CURRENT_OPTION: profile_name(shown),
         })
     _publish_scenes()
+    _publish_switch()
+
+
+def _publish_switch() -> None:
+    if not _switch:
+        return
+    names, port = _config.source_names(), _switch.port
+    state = media_player.States.ON if port else media_player.States.OFF
+    # Show the profile like a "now playing" title.
+    scene = _config.scene_for(port or 0)
+    device = _devices.get(scene.device) if scene else None
+    playing = device is not None and bool(device.awake)
+    _send(SCART_ID, {
+        media_player.Attributes.STATE: media_player.States.UNKNOWN if port is None else state,
+        media_player.Attributes.SOURCE: names[port - 1] if port and port <= len(names) else "",
+        media_player.Attributes.SOURCE_LIST: names,
+        media_player.Attributes.MEDIA_TITLE: profile_name(device.profile) if playing else "",
+        media_player.Attributes.MEDIA_ARTIST: DEVICES[scene.device] if playing else "",
+    })
+
+
+def _on_external_input(port: int) -> None:
+    """The switch changed by itself, e.g. because a console was turned on."""
+    scene = _config.scene_for(port) if _config.follow_switch else None
+    device = _devices.get(scene.device) if scene else None
+    if device and device.awake and device.profile != scene.profile:
+        _LOG.info("SCART input %d became active: loading '%s'", port, scene.profile)
+        task = asyncio.create_task(_status_of(device.load_profile(scene.profile)))
+        _background.add(task)
+        task.add_done_callback(_background.discard)
+
+
+def _on_titles(titles: tuple[str, ...]) -> None:
+    """Keep our names in step with the switch."""
+    if list(titles) == _config.port_titles:
+        return
+    new = copy.deepcopy(_config)
+    new.port_titles, new.scart_ports = list(titles), len(titles)
+    try:
+        new.save()
+    except OSError as e:
+        _LOG.error("Failed to save the input names: %s", e)
+    task = asyncio.create_task(apply_config(new))
+    _background.add(task)
+    task.add_done_callback(_background.discard)
 
 
 def _publish_scenes() -> None:
     current = ""
-    for scene in _config.active_scenes():
+    names = _config.scene_names()
+    for name, scene in names.items():
         device = _devices.get(scene.device)
         if device and device.awake and device.profile == scene.profile:
-            current = current or scene.name
+            current = current or name
     _send(SCENES_ID, {
-        select.Attributes.OPTIONS: [s.name for s in _config.active_scenes()],
+        select.Attributes.OPTIONS: list(names),
         select.Attributes.CURRENT_OPTION: current,
     })
 
@@ -262,6 +368,11 @@ async def _on_remote(
                 return await _status_of(device.power_off())
             case remote.Commands.TOGGLE:
                 return await _status_of(device.toggle())
+            case name if name in PROFILE_COMMANDS:
+                path = _profile_for(device, name)
+                if not path:
+                    return ucapi.StatusCodes.NOT_FOUND
+                return await _status_of(device.load_profile(path))
 
     if not names or any(n not in COMMAND_MAP for n in names):
         _LOG.warning("%s: unknown command %s", entity.id, names)
@@ -271,6 +382,21 @@ async def _on_remote(
     delay_ms = _number(params, "delay", 50, 10000)
     commands = [COMMAND_MAP[n] for n in names] * repeat
     return await _status_of(device.press(commands, delay_ms / 1000))
+
+
+def _profile_for(device: Device, name: str) -> str:
+    """The profile a PROFILE_... command should load. Empty if there is none."""
+    if name == "PROFILE_RELOAD":
+        return device.profile
+    if name == "PROFILE_COMPARE":
+        return device.other_profile
+    profiles = device.listing.profiles if device.listing else []
+    if not profiles:
+        return ""
+    step = 1 if name == "PROFILE_NEXT" else -1
+    if device.profile not in profiles:
+        return profiles[0 if step > 0 else -1]
+    return profiles[(profiles.index(device.profile) + step) % len(profiles)]
 
 
 def _pick(options: list[str], current: str, cmd_id: str, params: dict[str, Any]) -> str | None:
@@ -319,9 +445,47 @@ async def _run_scene(scene: Scene | None) -> ucapi.StatusCodes:
     if device is None:
         return ucapi.StatusCodes.NOT_FOUND
     switch: Callable | None = None
-    if scene.port and _config.scart_host:
-        switch = functools.partial(scart.select, _config.scart_host, scene.port)
+    if scene.port and _switch:
+        switch = functools.partial(_switch.select, scene.port)
     return await _status_of(device.run_scene(scene.profile, switch))
+
+
+async def _on_switch(
+    entity: ucapi.MediaPlayer, cmd_id: str, params: dict[str, Any] | None, **_: Any
+) -> ucapi.StatusCodes:
+    if _switch is None:
+        return ucapi.StatusCodes.NOT_FOUND
+    match cmd_id:
+        case media_player.Commands.ON:
+            port = _switch.port or _switch.last_used
+        case media_player.Commands.OFF:
+            port = scart.AUTO
+        case media_player.Commands.TOGGLE:
+            port = scart.AUTO if _switch.port else _switch.last_used
+        case media_player.Commands.SELECT_SOURCE:
+            names, source = _config.source_names(), (params or {}).get("source")
+            if source not in names:
+                return ucapi.StatusCodes.BAD_REQUEST
+            port = names.index(source) + 1
+            # Choosing an input also loads the profile that's tied to it.
+            if scene := _config.scene_for(port):
+                return await _run_scene(scene)
+        case _:
+            return ucapi.StatusCodes.BAD_REQUEST
+    # Retries can take a while: carry on in the background rather than block.
+    task = asyncio.create_task(_switch.select(port))
+    _background.add(task)
+    task.add_done_callback(_switch_done)
+    done, _pending = await asyncio.wait({task}, timeout=RESPONSE_WAIT_S)
+    if done and task.exception():
+        return ucapi.StatusCodes.SERVER_ERROR
+    return ucapi.StatusCodes.OK
+
+
+def _switch_done(task: asyncio.Task) -> None:
+    _background.discard(task)
+    if not task.cancelled() and task.exception():
+        _LOG.error("%s", task.exception())
 
 
 async def _on_scene_button(
@@ -337,7 +501,7 @@ async def _on_scene_button(
 async def _on_scene_select(
     entity: ucapi.Select, cmd_id: str, params: dict[str, Any] | None, **_: Any
 ) -> ucapi.StatusCodes:
-    scenes = {s.name: s for s in _config.active_scenes()}
+    scenes = _config.scene_names()
     current = entity.attributes.get(select.Attributes.CURRENT_OPTION, "")
     return await _run_scene(scenes.get(_pick(list(scenes), current, cmd_id, params or {})))
 
@@ -347,6 +511,10 @@ async def _on_scene_select(
 # ---------------------------------------------------------------------------
 
 def _set_polling(on: bool) -> None:
+    global _polling
+    _polling = on
+    if _switch:
+        _switch.set_polling(on)
     for device in _devices.values():
         if on:
             device.reset_folder()
@@ -381,6 +549,7 @@ async def on_subscribe_entities(entity_ids: list[str]) -> None:
     for device_id, device in _devices.items():
         _publish_device(device_id, device)
         device.refresh()
+    _publish_switch()
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +565,24 @@ def _driver_json() -> str:
     return "driver.json"
 
 
+async def _shut_down() -> None:
+    """Leave nothing behind: unmute the receiver and free the bridge's client slots."""
+    closing = [device.close() for device in _devices.values()]
+    if _switch:
+        closing.append(_switch.close())
+    closing.append(_denon.close())
+    await asyncio.wait_for(asyncio.gather(*closing, return_exceptions=True), 4)
+
+
+def _on_signal() -> None:
+    task = loop.create_task(_shut_down())
+    task.add_done_callback(lambda _: loop.stop())
+    _background.add(task)
+
+
 async def main() -> None:
+    for number in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(number, _on_signal)
     await apply_config(config.load())
     flow = SetupFlow(lambda: _config, _devices, apply_config)
     await api.init(_driver_json(), flow.handle)

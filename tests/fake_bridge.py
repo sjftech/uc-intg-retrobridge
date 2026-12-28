@@ -212,6 +212,10 @@ class FakeScart:
         self.port_selected = 0
         self.failures = 0
         self.requests = 0
+        self.titles = ["", "Saturn", "", "Mega Drive"] + [""] * 12
+        self.reports = True  # Old firmware only understands ?force.
+        self.history = []  # (input, was the receiver muted at the time)
+        self.is_muted = lambda: None
 
     async def start(self):
         app = web.Application()
@@ -231,9 +235,58 @@ class FakeScart:
         return web.Response(text="ok")
 
     async def ports(self, request):
+        if "force" not in request.query:
+            if not self.reports:
+                return web.Response(status=404)
+            return web.json_response({
+                "ports": [{"title": t, "detected": 0} for t in self.titles],
+                "active": self.port_selected, "forced": 0})
         self.requests += 1
         if self.failures:
             self.failures -= 1
             return web.Response(status=500)
         self.port_selected = int(request.query["force"])
+        self.history.append((self.port_selected, self.is_muted()))
+        return web.Response(text="ok")
+
+
+class FakeDenon:
+    """The two parts of a Denon receiver's web interface that we use."""
+
+    def __init__(self):
+        self.on, self.muted = True, False
+        self.changes = []
+        self.fail_unmute = 0
+
+    async def start(self):
+        app = web.Application()
+        app.router.add_post("/goform/AppCommand.xml", self.status)
+        app.router.add_get("/goform/formiPhoneAppMute.xml", self.mute)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        self.host = f"127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        return self
+
+    async def stop(self):
+        await self.runner.cleanup()
+
+    async def status(self, request):
+        body = await request.text()
+        assert body.index("GetAllZonePowerStatus") < body.index("GetAllZoneMuteStatus")
+        power, mute = "ON" if self.on else "STANDBY", "on" if self.muted else "off"
+        return web.Response(content_type="text/xml", text=(
+            '<?xml version="1.0" encoding="utf-8" ?>\n<rx>\n'
+            f"<cmd>\n<zone1>{power}</zone1>\n<zone2>OFF</zone2>\n</cmd>\n"
+            f"<cmd>\n<zone1>{mute}</zone1>\n<zone2>off</zone2>\n</cmd>\n</rx>"))
+
+    async def mute(self, request):
+        assert request.rel_url.raw_query_string in ("1+MuteOn", "1+MuteOff")
+        on = request.rel_url.raw_query_string == "1+MuteOn"
+        if not on and self.fail_unmute:
+            self.fail_unmute -= 1
+            return web.Response(status=500)
+        self.muted = on
+        self.changes.append(on)
         return web.Response(text="ok")

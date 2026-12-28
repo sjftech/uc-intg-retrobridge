@@ -1,5 +1,5 @@
 import asyncio
-import functools
+import contextlib
 import time
 
 import pytest
@@ -233,20 +233,40 @@ async def test_profile_change_after_button_is_noticed(rig):
 
 async def test_scene_wakes_switches_and_loads(rig):
     bridge, dev, _ = rig
-    switch = await FakeScart().start()
+    fake = await FakeScart().start()
+    nothing = lambda *_: None  # noqa: E731
+    switch = scart.Switch(fake.host, contextlib.nullcontext, nothing, nothing, nothing)
     try:
-        bridge.awake, switch.failures = False, 2
-        await dev.run_scene("Default.rt4", functools.partial(scart.select, switch.host, 4))
-        assert (bridge.awake, bridge.profile, switch.port_selected) == (True, "Default.rt4", 4)
-        assert switch.requests == 3
+        bridge.awake, fake.failures = False, 2
+        await dev.run_scene("Default.rt4", lambda: switch.select(4))
+        assert (bridge.awake, bridge.profile, fake.port_selected) == (True, "Default.rt4", 4)
+        assert fake.requests == 3
         # A dead switch is reported, but the profile still loads.
-        switch.failures = 99
+        fake.failures = 99
         with pytest.raises(BridgeError):
-            await dev.run_scene(
-                "Sega/Mega Drive.rt4", functools.partial(scart.select, switch.host, 5))
+            await dev.run_scene("Sega/Mega Drive.rt4", lambda: switch.select(5))
         assert bridge.profile == "Sega/Mega Drive.rt4"
     finally:
-        await switch.stop()
+        await switch.close()
+        await fake.stop()
+
+
+async def test_muted_while_a_profile_loads(rig):
+    _, dev, _ = rig
+    log = []
+
+    @contextlib.asynccontextmanager
+    async def quiet():
+        log.append("mute")
+        yield
+        log.append("done")
+
+    dev._quiet = quiet
+    await dev.press(["remote menu"])
+    assert log == []
+    await dev.press(["remote prof3"])
+    await dev.load_profile("Default.rt4")
+    assert log == ["mute", "done"] * 2
 
 
 async def test_status_tells_problems_apart(rig):

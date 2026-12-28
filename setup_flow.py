@@ -15,6 +15,7 @@ import ucapi
 
 import scart
 from config import DEVICES, Config, Scene
+from denon import Denon, DenonError
 from device import Device, Listing, parent, profile_name
 from retrobridge import BridgeError, RetroBridge, normalise_host
 
@@ -71,6 +72,7 @@ class SetupFlow:
         self._device = ""
         self._purpose = ""  # "scene" or "folder"
         self._profile = ""
+        self._port = 0
 
     async def handle(self, msg: ucapi.SetupDriver) -> ucapi.SetupAction:
         if isinstance(msg, ucapi.DriverSetupRequest):
@@ -100,20 +102,21 @@ class SetupFlow:
         self, message: str | None = None, error: str | None = None, default: str = "finish"
     ) -> ucapi.SetupAction:
         self._next = self._on_menu
-        scenes = self._config.active_scenes()
+        scenes = self._config.scene_names()
         items = {
             "finish": "Finish",
-            "add": "Add a console",
+            "add": "Tie a profile to an input" if self._config.scart_host else "Add a console",
             **({"remove": "Remove a console"} if scenes else {}),
             "folder": "Choose the favourites folder",
-            "connections": "Change addresses",
+            **({"names": "Name the SCART inputs"} if self._can_name() else {}),
+            "connections": "Change addresses and muting",
         }
         summary = "None yet"
         if scenes:
             summary = "\n".join(
-                f"- {s.name}: {profile_name(s.profile)}"
+                f"- {name}: {profile_name(s.profile)}"
                 + (f", SCART input {s.port}" if s.port else "")
-                for s in scenes
+                for name, s in scenes.items()
             )
         return _form(
             "RetroTINK setup",
@@ -126,16 +129,18 @@ class SetupFlow:
     async def _on_menu(self, values: dict[str, str]) -> ucapi.SetupAction:
         match values.get("action"):
             case "add":
-                return await self._start_browsing("scene")
+                return await self._start_adding()
             case "folder":
                 return await self._start_browsing("folder")
             case "remove":
                 self._next = self._on_remove
-                items = {s.id: s.name for s in self._config.active_scenes()}
+                items = {s.id: name for name, s in self._config.scene_names().items()}
                 return _form(
                     "Remove a console",
                     _choice("scene", "Console", {"": "Cancel", **items}),
                 )
+            case "names" if self._can_name():
+                return self._names()
             case "connections":
                 return self._connections(self._config)
         self._next = None
@@ -143,12 +148,37 @@ class SetupFlow:
 
     async def _on_remove(self, values: dict[str, str]) -> ucapi.SetupAction:
         new = copy.deepcopy(self._config)
-        gone = [s.name for s in new.scenes if s.id == values.get("scene")]
+        gone = [n for n, s in new.scene_names().items() if s.id == values.get("scene")]
         if not gone:
             return self._menu()
         new.scenes = [s for s in new.scenes if s.id != values["scene"]]
         await self._save(new)
         return self._menu(f"Removed {gone[0]}.")
+
+    def _can_name(self) -> bool:
+        """Only needed if the switch doesn't give us titles."""
+        return bool(self._config.scart_host) and not any(self._config.port_titles)
+
+    def _names(self) -> ucapi.SetupAction:
+        self._next = self._on_names
+        return _form(
+            "Name the SCART inputs",
+            *(
+                _text(f"port_{port}", f"Input {port}", name)
+                for port, name in enumerate(self._config.source_names(), 1)
+            ),
+        )
+
+    async def _on_names(self, values: dict[str, str]) -> ucapi.SetupAction:
+        new = copy.deepcopy(self._config)
+        new.port_names = {}
+        defaults = new.source_names()  # What you'd get without any custom names.
+        for port, default in enumerate(defaults, 1):
+            name = (values.get(f"port_{port}") or "").strip()
+            if name and name != default:
+                new.port_names[str(port)] = name
+        await self._save(new)
+        return self._menu("Input names saved.")
 
     # -- addresses ----------------------------------------------------------
 
@@ -172,9 +202,26 @@ class SetupFlow:
             ),
             _choice(
                 "scart_ports",
-                "Games Care RGB Switch: number of inputs",
+                "Games Care RGB Switch: number of inputs, if it can't be detected",
                 {str(n): str(n) for n in (8, 16, 24, 32)},
                 str(values.scart_ports),
+            ),
+            _text(
+                "denon_host",
+                "Denon receiver to mute during changes: IP address (blank if none)",
+                values.denon_host,
+            ),
+            _choice(
+                "mute_s",
+                "Unmute the Denon after",
+                {"1": "1 second", "2": "2 seconds", "3": "3 seconds", "5": "5 seconds"},
+                str(values.mute_s),
+            ),
+            _choice(
+                "follow",
+                "When the switch changes by itself, load the profile tied to that input",
+                {"yes": "Yes", "no": "No"},
+                "yes" if values.follow_switch else "no",
             ),
         )
 
@@ -188,6 +235,12 @@ class SetupFlow:
         new.scart_host = normalise_host(values.get("scart_host") or "")
         ports = values.get("scart_ports") or ""
         new.scart_ports = int(ports) if ports in ("8", "16", "24", "32") else 8
+        new.denon_host = normalise_host(values.get("denon_host") or "")
+        mute = values.get("mute_s") or ""
+        new.mute_s = int(mute) if mute in ("1", "2", "3", "5") else 2
+        new.follow_switch = values.get("follow") != "no"
+        if new.scart_host != self._config.scart_host:
+            new.port_titles = []
         if error := await self._check(new):
             return self._connections(new, error)
         await self._save(new)
@@ -214,12 +267,39 @@ class SetupFlow:
             seen[bridge_id] = name
         if new.scart_host:
             try:
-                await scart.check(new.scart_host)
+                if state := await scart.read(new.scart_host):
+                    new.port_titles = list(state.titles)
+                    new.scart_ports = len(state.titles)
             except scart.ScartError as e:
                 return str(e)
+        if new.denon_host:
+            try:
+                await Denon(new.denon_host).status()
+            except DenonError as e:
+                return f"{e}. Is it switched on?"
         return None
 
     # -- browsing the SD card -----------------------------------------------
+
+    async def _start_adding(self) -> ucapi.SetupAction:
+        self._port = 0
+        if not self._config.scart_host:
+            return await self._start_browsing("scene")
+        self._next = self._on_port
+        items = {}
+        for port, name in enumerate(self._config.source_names(), 1):
+            scene = self._config.scene_for(port)
+            label = name if name == f"Input {port}" else f"{port}: {name}"
+            items[str(port)] = label + (f" (now {profile_name(scene.profile)})" if scene else "")
+        return _form(
+            "Which input?",
+            _choice("port", "SCART input", {**items, "0": "Not on the SCART switch"}),
+        )
+
+    async def _on_port(self, values: dict[str, str]) -> ucapi.SetupAction:
+        port = values.get("port") or "0"
+        self._port = int(port) if port.isdecimal() else 0
+        return await self._start_browsing("scene")
 
     async def _start_browsing(self, purpose: str) -> ucapi.SetupAction:
         self._purpose = purpose
@@ -274,7 +354,9 @@ class SetupFlow:
             return await self._browse(path)
         if kind == "profile":
             self._profile = path
-            return self._scene_details(profile_name(path), "0")
+            if self._port:
+                return await self._tie()
+            return self._scene_details(profile_name(path))
         if kind == "use":
             new = copy.deepcopy(self._config)
             new.folders[self._device] = path
@@ -282,36 +364,43 @@ class SetupFlow:
             return self._menu(f"The profile list now starts in /profile/{path}".rstrip("/") + ".")
         return self._menu()
 
-    # -- console details ----------------------------------------------------
+    # -- saving a console --------------------------------------------------
 
-    def _scene_details(self, name: str, port: str, error: str | None = None) -> ucapi.SetupAction:
+    async def _tie(self) -> ucapi.SetupAction:
+        """Tie the profile to the input, replacing what was there."""
+        new = copy.deepcopy(self._config)
+        old = [s for s in new.scenes if s.port == self._port]
+        new.scenes = [s for s in new.scenes if s.port != self._port]
+        # Keeping the ID keeps the button on the Remote's pages.
+        new.scenes.append(
+            Scene(
+                id=old[0].id if old else uuid.uuid4().hex[:8],
+                name=old[0].name if old else "",
+                device=self._device,
+                profile=self._profile,
+                port=self._port,
+            )
+        )
+        await self._save(new)
+        name = self._config.source_names()[self._port - 1]
+        return self._menu(f"{name} now loads {profile_name(self._profile)}.", default="add")
+
+    def _scene_details(self, name: str, error: str | None = None) -> ucapi.SetupAction:
         self._next = self._on_scene_details
-        ports = {"0": "Don't switch"}
-        ports |= {str(n): f"Input {n}" for n in range(1, self._config.scart_ports + 1)}
         return _form(
             "Console",
             _error(error),
             _note("Profile", profile_name(self._profile)),
             _text("name", "Name on the Remote", name),
-            _choice("port", "SCART input", ports, port) if self._config.scart_host else None,
         )
 
     async def _on_scene_details(self, values: dict[str, str]) -> ucapi.SetupAction:
         name = (values.get("name") or "").strip()
-        port = values.get("port") or "0"
         if not name:
-            return self._scene_details(name, port, "Enter a name.")
+            return self._scene_details(name, "Enter a name.")
+        if name.lower() in (existing.lower() for existing in self._config.scene_names()):
+            return self._scene_details(name, f"There is already a console called {name}.")
         new = copy.deepcopy(self._config)
-        if any(s.name.lower() == name.lower() for s in new.scenes):
-            return self._scene_details(name, port, f"There is already a console called {name}.")
-        new.scenes.append(
-            Scene(
-                id=uuid.uuid4().hex[:8],
-                name=name,
-                device=self._device,
-                profile=self._profile,
-                port=int(port) if port.isdecimal() else 0,
-            )
-        )
+        new.scenes.append(Scene(uuid.uuid4().hex[:8], name, self._device, self._profile))
         await self._save(new)
         return self._menu(f"Added {name}.", default="add")

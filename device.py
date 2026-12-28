@@ -1,6 +1,7 @@
 """A RetroTINK-4K behind a Retro-Bridge: command queue, state and profiles."""
 
 import asyncio
+import contextlib
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -75,17 +76,19 @@ class Device:
         self,
         bridge: RetroBridge,
         on_change: Callable[["Device"], None],
-        start_folder: str = "",
+        quiet: Callable[[], contextlib.AbstractAsyncContextManager] = contextlib.nullcontext,
     ):
         self.bridge = bridge
         self.awake: bool | None = None
         self.status = ""
         self.profile = ""
+        self.other_profile = ""  # The one before, to compare with.
         self.input = ""
-        self.start_folder = start_folder
+        self.start_folder = ""
         self.listing: Listing | None = None
 
         self._on_change = on_change
+        self._quiet = quiet  # Mutes the receiver while a profile loads.
         self._queue: asyncio.Queue[tuple[Job, asyncio.Future]] = asyncio.Queue(MAX_QUEUE)
         self._waking = False
         self._refresh_pending = False
@@ -126,11 +129,14 @@ class Device:
         await self._submit(job)
 
     async def press(self, commands: list[str], delay_s: float = 0.05) -> None:
+        loads_profile = any(re.fullmatch(r"remote prof\d+", c) for c in commands)
+
         async def job():
-            for i, command in enumerate(commands):
-                if i:
-                    await asyncio.sleep(delay_s)
-                await self._do_send(command)
+            async with self._quiet() if loads_profile else contextlib.nullcontext():
+                for i, command in enumerate(commands):
+                    if i:
+                        await asyncio.sleep(delay_s)
+                    await self._do_send(command)
             self._refresh_later()
 
         await self._submit(job, wait=not self._waking)
@@ -241,7 +247,8 @@ class Device:
 
     async def _do_load(self, path: str) -> None:
         # Can be slow if the output has to resync.
-        reply = await self.bridge.send(f"prof load {path}", timeout_ms=10000)
+        async with self._quiet():
+            reply = await self.bridge.send(f"prof load {path}", timeout_ms=10000)
         if "prof load ok" not in reply:
             raise CommandRefused(f"Could not load '{path}': {reply}")
         self._update(awake=True, profile=path)
@@ -291,7 +298,7 @@ class Device:
                     return
                 reply = ""
             if match := re.search(r"prof loaded=1\b.*?\bfile=(.+)", reply):
-                self.profile = match[1].strip()
+                self._set_profile(match[1].strip())
             elif "prof loaded=0" in reply:
                 self.profile = ""
             reply = await self.bridge.send("input", completion="idle_gap", background=True)
@@ -339,8 +346,14 @@ class Device:
             _LOG.info("%s: %s", self.bridge.host, status)
             self.status = status
         if profile is not None:
-            self.profile = profile
+            self._set_profile(profile)
         self._on_change(self)
+
+    def _set_profile(self, path: str) -> None:
+        if path != self.profile:
+            if self.profile:
+                self.other_profile = self.profile
+            self.profile = path
 
     def _note(self, error: BridgeError) -> None:
         """Show why something failed."""

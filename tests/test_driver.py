@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import websockets
 
-from fake_bridge import FakeBridge, FakeScart
+from fake_bridge import FakeBridge, FakeDenon, FakeScart
 
 ROOT = Path(__file__).parent.parent
 DRIVER = os.environ.get("DRIVER_CMD", f"{sys.executable} {ROOT / 'driver.py'}").split()
@@ -99,7 +99,8 @@ async def start_driver(tmp_path):
 @pytest.mark.asyncio
 async def test_full_session(tmp_path):
     pro, ce = await FakeBridge("aaaa").start(), await FakeBridge("bbbb").start()
-    switch = await FakeScart().start()
+    switch, avr = await FakeScart().start(), await FakeDenon().start()
+    switch.is_muted = lambda: avr.muted
     ce.awake = False
     proc, r = await start_driver(tmp_path)
     try:
@@ -112,8 +113,12 @@ async def test_full_session(tmp_path):
         assert "same Retro-Bridge" in page["raw"]
         page = await r.answer(pro_host=pro.host, scart_host="127.0.0.1:1")
         assert "SCART switch" in page["raw"]
+        page = await r.answer(pro_host=pro.host, scart_host=switch.host, denon_host="127.0.0.1:1")
+        assert "Is it switched on?" in page["raw"]
         page = await r.answer(pro_host=f"http://{pro.host}/ ", ce_host=ce.host,
-                              scart_host=switch.host, scart_ports="16")
+                              scart_host=switch.host, scart_ports="16",
+                              denon_host=avr.host, mute_s="1")
+        assert avr.changes == []
         assert page["title"] == "RetroTINK setup"
         assert switch.requests == 0  # Checking it must not make it click.
 
@@ -125,37 +130,41 @@ async def test_full_session(tmp_path):
         page = await r.answer(entry="use:Sega")
         assert "starts in /profile/Sega" in page["raw"]
 
-        # --- A console, found by browsing from the favourites folder ---
-        await r.answer(action="add")
+        # --- Tie a profile to an input, named by the switch ---
+        page = await r.answer(action="add")
+        assert len(choices(page["port"])) == 17
+        assert "4: Mega Drive" in page["raw"]
+        page = await r.answer(port="4")
         page = await r.answer(device="rt4k_pro")
         assert choices(page["entry"]) == [
             "profile:Sega/Mega Drive.rt4", "profile:Sega/Saturn RGB.rt4",
             "open:Sega/Extra", "open:", "cancel:"]
         page = await r.answer(entry="profile:Sega/Mega Drive.rt4")
-        assert page["name"]["text"]["value"] == "Mega Drive"
-        assert len(choices(page["port"])) == 17
-        page = await r.answer(name="Mega Drive ", port="4")
-        assert "Added Mega Drive" in page["raw"]
+        assert "Mega Drive now loads Mega Drive" in page["raw"]
 
-        # One on the CE is refused while it's asleep, then works from the root.
+        # One on the CE, not on the switch: refused while it's asleep.
         await r.answer(action="add")
+        await r.answer(port="0")
         page = await r.answer(device="rt4k_ce")
         assert "Is the RetroTINK-4K CE on?" in page["raw"]
         ce.awake = True
         await r.answer(action="add")
+        await r.answer(port="0")
         await r.answer(device="rt4k_ce")
         page = await r.answer(entry="profile:Default.rt4")
-        page = await r.answer(name="mega drive", port="0")
+        assert page["name"]["text"]["value"] == "Default"
+        page = await r.answer(name="mega drive")
         assert "already a console" in page["raw"]
-        page = await r.answer(name="PS2", port="0")
+        page = await r.answer(name="PS2 ")
+        assert "names" not in choices(page["action"])  # The switch has them.
         assert await r.answer(action="finish") is None
 
         entities = await r.entities()
         buttons = {e["name"]["en"]: i for i, e in entities.items() if e["entity_type"] == "button"}
         assert set(buttons) == {"Mega Drive", "PS2"}
-        assert len(entities) == 2 * 5 + 2 + 1
+        assert len(entities) == 2 * 5 + 2 + 1 + 1
         options = entities["rt4k_pro"]["options"]
-        assert len(set(options["simple_commands"])) == 53  # Same as uc-intg-rt4k
+        assert len(set(options["simple_commands"])) == 57  # 53 as in uc-intg-rt4k, plus 4
         assert all(len(c) <= 20 for c in options["simple_commands"])
 
         # --- What the Remote shows ---
@@ -180,11 +189,61 @@ async def test_full_session(tmp_path):
         switch.failures = 1
         assert await r.cmd("push", buttons["Mega Drive"], "button") == 200
         assert (pro.profile, switch.port_selected) == ("Sega/Mega Drive.rt4", 4)
+        assert switch.history == [(4, True)]  # Muted at the moment it switched.
         await r.attr("consoles", current_option="Mega Drive")
+        states = {e["entity_id"]: e["attributes"]
+                  for e in (await r.req("get_entity_states"))["msg_data"]}
+        assert (states["scart_switch"]["state"], states["scart_switch"]["source"]) == \
+            ("ON", "Mega Drive")
+        assert states["scart_switch"]["media_title"] == "Mega Drive"
+        assert states["scart_switch"]["source_list"][:5] == \
+            ["Input 1", "Saturn", "Input 3", "Mega Drive", "Input 5"]
+        await asyncio.sleep(1.3)
+        assert avr.changes == [True, False]
+
+        # A console turned on by hand: the switch changes, the profile follows.
+        r.events.clear()
+        pro.profile = "Default.rt4"
+        assert await r.cmd("send_cmd", command="STAT") == 200
+        await r.attr("rt4k_pro_profile", value="Default")
+        switch.port_selected = 0
+        await r.attr("scart_switch", state="OFF")
+        switch.port_selected = 4
+        await r.attr("scart_switch", source="Mega Drive")
+        await r.attr("rt4k_pro_profile", value="Mega Drive")
+        assert pro.profile == "Sega/Mega Drive.rt4"
+
+        # Renamed on the switch: the button follows.
+        switch.titles[3] = "MD"
+        async with asyncio.timeout(10):
+            while (await r.entities())[buttons["Mega Drive"]]["name"]["en"] != "MD":
+                await asyncio.sleep(0.5)
+        switch.titles[3] = "Mega Drive"
+        async with asyncio.timeout(10):
+            while (await r.entities())[buttons["Mega Drive"]]["name"]["en"] != "Mega Drive":
+                await asyncio.sleep(0.5)
+        switch.history.clear()
         count = switch.requests
         assert await r.cmd("select_option", "consoles", "select", option="PS2") == 200
         assert (ce.profile, switch.requests) == ("Default.rt4", count)
         assert await r.cmd("select_option", "consoles", "select", option="Nope") == 404
+
+        # --- The switch by itself ---
+        async def scart(cmd, **p):
+            return await r.cmd(cmd, "scart_switch", "media_player", **p)
+        assert await scart("select_source", source="Saturn") == 200
+        await r.attr("scart_switch", state="ON", source="Saturn")
+        assert await scart("select_source", source="Nope") == 400
+        assert await scart("off") == 200
+        await r.attr("scart_switch", state="OFF", source="")
+        assert await scart("on") == 200
+        assert await scart("toggle") == 200
+        assert [p for p, _ in switch.history] == [2, 0, 2, 0]
+        assert all(muted for _, muted in switch.history)
+        # Choosing an input does everything its button does.
+        assert await r.cmd("select_option", "rt4k_pro_profiles", "select", option="Saturn RGB") == 200
+        assert await scart("select_source", source="Mega Drive") == 200
+        assert (pro.profile, switch.port_selected) == ("Sega/Mega Drive.rt4", 4)
 
         # --- Profile list ---
         async def pick(cmd="select_option", **p):
@@ -205,6 +264,16 @@ async def test_full_session(tmp_path):
         assert pro.profile == "Sega/Mega Drive.rt4"
         assert await pick(option="Nope") == 400
 
+        # --- Profile buttons ---
+        for command, profile in (
+            ("PROFILE_NEXT", "Saturn RGB"), ("PROFILE_NEXT", "Mega Drive"),
+            ("PROFILE_PREVIOUS", "Saturn RGB"), ("PROFILE_COMPARE", "Mega Drive"),
+            ("PROFILE_COMPARE", "Saturn RGB"), ("PROFILE_RELOAD", "Saturn RGB"),
+        ):
+            pro.received.clear()
+            assert await r.cmd("send_cmd", command=command) == 200
+            assert pro.received == [f"prof load Sega/{profile}.rt4"]
+
         # --- Remote commands still work as before ---
         pro.received.clear()
         assert await r.cmd("send_cmd", command="MENU") == 200
@@ -223,9 +292,14 @@ async def test_full_session(tmp_path):
         await r.attr("rt4k_pro", state="ON")
         await asyncio.sleep(0.5)
         assert pro.received[-1] == "prof load Sega/Mega Drive.rt4"
+        # Stopping in the middle of a mute must not leave the receiver silent.
+        assert await scart("select_source", source="Saturn") == 200
+        assert avr.muted
         await r.ws.close()
         proc.terminate()
         await proc.wait()
+        assert not avr.muted
+        assert pro.clients == {}
 
         # --- Settings survive a restart ---
         proc, r = await start_driver(tmp_path)
@@ -242,13 +316,13 @@ async def test_full_session(tmp_path):
         assert await r.answer(action="finish") is None
         assert set(await r.entities()) == {
             "rt4k_pro", "rt4k_pro_profiles", "rt4k_pro_status", "rt4k_pro_profile",
-            "rt4k_pro_input", "consoles", buttons["Mega Drive"]}
+            "rt4k_pro_input", "consoles", "scart_switch", buttons["Mega Drive"]}
         assert await r.cmd("send_cmd", command="OK") == 200
     finally:
         if proc.returncode is None:
             proc.terminate()
             await proc.wait()
-        for fake in (pro, ce, switch):
+        for fake in (pro, ce, switch, avr):
             await fake.stop()
 
 
