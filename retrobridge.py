@@ -34,6 +34,14 @@ class BridgeBusy(BridgeError):
     """Another app is using the RetroTINK. The command did not run."""
 
 
+class Unreachable(BridgeError):
+    """The bridge did not answer over the network."""
+
+
+class LinkDown(BridgeError):
+    """The bridge works, but no RetroTINK is connected to it."""
+
+
 class NoReply(BridgeError):
     """The RetroTINK did not answer. The command may still have run."""
 
@@ -85,6 +93,7 @@ class RetroBridge:
         *,
         completion: str = "first_reply_line",
         timeout_ms: int = 1000,
+        background: bool = False,
     ) -> str:
         """
         Send one serial command and return the RetroTINK's reply.
@@ -93,6 +102,8 @@ class RetroBridge:
         command may already have run.
         """
         query = f"completion={completion}&timeout_ms={timeout_ms}"
+        if background:
+            query += "&priority=background"
         status, headers, body = await self._client_request(
             lambda: f"transactions?request_id={self._take_id()}&{query}",
             data=f"{command}\r\n".encode(),
@@ -103,6 +114,8 @@ class RetroBridge:
         if status == 504:
             raise NoReply(f"No reply to '{command}'")
         reason = headers.get("X-Retro-Bridge-Result") or _json(body).get("error")
+        if reason == "disconnected":
+            raise LinkDown("No RetroTINK is connected to the Retro-Bridge")
         raise BridgeError(f"'{command}' failed: HTTP {status} {reason}")
 
     async def wake(self, timeout_ms: int = 30000) -> None:
@@ -116,9 +129,76 @@ class RetroBridge:
         state = data.get("state")
         if status == 200 and state == "ready":
             return
-        if state == "busy":
+        if state == "unavailable":
+            raise LinkDown("No RetroTINK is connected to the Retro-Bridge")
+        if state == "busy" or data.get("error") == "wake_superseded":
             raise BridgeBusy("Another app is using the RetroTINK")
         raise BridgeError(f"Wake failed: HTTP {status} {state or data.get('error')}")
+
+    async def read_lines(self, command: str, last: tuple[str, ...]) -> list[str]:
+        """
+        Send a command with a long text reply and return its lines.
+
+        Transactions stop at 4 KB, about 60 files of a folder listing, so this
+        reserves the RetroTINK with a lease. Reading ends at the first line that
+        starts with one of `last`.
+        """
+        loop = asyncio.get_running_loop()
+        lease_id = 0
+
+        def path() -> str:
+            nonlocal lease_id
+            lease_id = self._take_id()
+            return f"leases?lease_id={lease_id}&idle_ms=5000&lifetime_ms=20000"
+
+        status, _, body = await self._client_request(path, data=b"", timeout=5)
+        if status >= 400:
+            raise BridgeError(f"No lease: HTTP {status} {_json(body).get('error')}")
+        lease = f"/clients/{self._client_id}/leases/{lease_id}"
+        try:
+            deadline = loop.time() + 3
+            while (state := _json(body).get("state")) != "active":
+                if state != "queued":
+                    raise LinkDown(f"The Retro-Bridge refused a lease: {state}")
+                if loop.time() > deadline:
+                    raise BridgeBusy("Another app is using the RetroTINK")
+                await asyncio.sleep(0.1)
+                _, _, body = await self._request("GET", lease, timeout=3)
+
+            status, _, body = await self._request(
+                "POST", f"{lease}/write?wait_ms=1000",
+                data=f"{command}\r\n".encode(), timeout=4,
+            )
+            if status >= 400:
+                raise BridgeError(f"'{command}' not sent: {_json(body).get('error')}")
+
+            received, cursor = b"", 0
+            deadline = loop.time() + 3
+            while loop.time() < deadline:
+                status, headers, body = await self._request(
+                    "GET", f"{lease}/read?cursor={cursor}&wait_ms=1000", timeout=4
+                )
+                if status >= 400 or headers.get("X-Retro-Bridge-Overflow") == "true":
+                    raise BridgeError(f"'{command}': the reply was cut short")
+                if not body:
+                    continue
+                deadline = loop.time() + 3
+                cursor = int(headers["X-Retro-Bridge-Cursor"])
+                received += body
+                # Only whole lines: the last one may still be arriving.
+                lines = [
+                    line.removeprefix("[COM]").strip()
+                    for line in received.decode("utf-8", "replace").split("\n")[:-1]
+                ]
+                for i, line in enumerate(lines):
+                    if line.startswith(last):
+                        return [text for text in lines[: i + 1] if text]
+            raise NoReply(f"No complete reply to '{command}'")
+        finally:
+            try:
+                await self._request("POST", f"{lease}/release", data=b"", timeout=3)
+            except BridgeError:
+                pass  # It expires by itself.
 
     # -- internals ----------------------------------------------------------
 
@@ -187,7 +267,7 @@ class RetroBridge:
             ) as resp:
                 return resp.status, resp.headers, await resp.read()
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
-            raise BridgeError(
+            raise Unreachable(
                 f"Cannot reach Retro-Bridge at {self.host}: {e or type(e).__name__}"
             ) from e
 

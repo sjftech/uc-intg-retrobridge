@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import time
 
 import pytest
@@ -6,7 +7,8 @@ import pytest_asyncio
 
 import device as device_module
 from device import CommandRefused, Device, QueueFull
-from fake_bridge import FakeBridge
+import scart
+from fake_bridge import FakeBridge, FakeScart
 from retrobridge import BridgeBusy, BridgeError, NoReply, RetroBridge, normalise_host
 
 pytestmark = pytest.mark.asyncio
@@ -16,7 +18,7 @@ pytestmark = pytest.mark.asyncio
 async def rig():
     bridge = await FakeBridge().start()
     states = []
-    dev = Device(RetroBridge(bridge.host), states.append)
+    dev = Device(RetroBridge(bridge.host), lambda d: states.append(d.awake))
     yield bridge, dev, states
     await dev.close()
     await bridge.stop()
@@ -171,3 +173,110 @@ async def test_close_frees_client_slot(rig):
     await dev.press(["remote menu"])
     await dev.close()
     assert bridge.clients == {}
+
+
+async def eventually(check, timeout=4):
+    async with asyncio.timeout(timeout):
+        while not check():
+            await asyncio.sleep(0.05)
+
+
+async def test_wake_waits_for_another_app(rig):
+    bridge, dev, _ = rig
+    bridge.awake, bridge.wake_busy = False, 3
+    await dev.power_on()
+    assert bridge.awake
+
+
+async def test_refresh_reads_profile_input_and_first_folder(rig):
+    bridge, dev, _ = rig
+    dev.start_folder = "Sega"
+    dev.refresh()
+    await eventually(lambda: dev.listing)
+    assert (dev.profile, dev.input, dev.status) == ("Sega/Saturn RGB.rt4", "HDMI", "Ready")
+    assert dev.listing.profiles == ["Sega/Mega Drive.rt4", "Sega/Saturn RGB.rt4"]
+    assert dev.listing.folders == ["Sega/Extra"]
+    assert bridge.listed == ["Sega"]
+
+
+async def test_missing_favourites_folder_falls_back_to_root(rig):
+    _, dev, _ = rig
+    dev.start_folder = "Gone"
+    dev.refresh()
+    await eventually(lambda: dev.listing and dev.listing.profiles)
+    assert dev.listing.folder == ""
+
+
+async def test_folder_with_spaces_and_hundreds_of_files(rig):
+    bridge, dev, _ = rig
+    listing = await dev.browse("Kuro Houou CRT", 10)
+    assert len(listing.profiles) == 400
+    assert listing.profiles[399] == "Kuro Houou CRT/Mask 399 - 4K HDR.rt4"
+    assert bridge.leases == {}
+
+
+async def test_load_profile(rig):
+    bridge, dev, _ = rig
+    await dev.load_profile("Kuro Houou CRT/Mask 007 - 4K HDR.rt4")
+    assert bridge.profile == dev.profile == "Kuro Houou CRT/Mask 007 - 4K HDR.rt4"
+    with pytest.raises(CommandRefused):
+        await dev.load_profile("Nope.rt4")
+    assert dev.profile == bridge.profile
+
+
+async def test_profile_change_after_button_is_noticed(rig):
+    bridge, dev, _ = rig
+    await dev.press(["remote prof1"])
+    bridge.profile = "Default.rt4"
+    await eventually(lambda: dev.profile == "Default.rt4")
+
+
+async def test_scene_wakes_switches_and_loads(rig):
+    bridge, dev, _ = rig
+    switch = await FakeScart().start()
+    try:
+        bridge.awake, switch.failures = False, 2
+        await dev.run_scene("Default.rt4", functools.partial(scart.select, switch.host, 4))
+        assert (bridge.awake, bridge.profile, switch.port_selected) == (True, "Default.rt4", 4)
+        assert switch.requests == 3
+        # A dead switch is reported, but the profile still loads.
+        switch.failures = 99
+        with pytest.raises(BridgeError):
+            await dev.run_scene(
+                "Sega/Mega Drive.rt4", functools.partial(scart.select, switch.host, 5))
+        assert bridge.profile == "Sega/Mega Drive.rt4"
+    finally:
+        await switch.stop()
+
+
+async def test_status_tells_problems_apart(rig):
+    bridge, dev, _ = rig
+    dev.refresh()
+    await eventually(lambda: dev.status == "Ready")
+    bridge.link = False
+    dev.refresh()
+    await eventually(lambda: dev.status == "RetroTINK not connected")
+    bridge.link, bridge.awake = True, False
+    dev.refresh()
+    await eventually(lambda: dev.status == "Asleep", 6)
+    # Switched on with its own remote.
+    bridge.awake = True
+    dev.refresh()
+    await eventually(lambda: dev.status == "Ready")
+    await bridge.stop()
+    dev.refresh()
+    await eventually(lambda: dev.status == "Retro-Bridge offline")
+
+
+async def test_polling_can_be_paused(rig, monkeypatch):
+    bridge, dev, _ = rig
+    monkeypatch.setattr(device_module, "POLL_S", 0.1)
+    dev.set_polling(True)
+    await eventually(lambda: dev.status == "Ready")
+    bridge.profile = "Default.rt4"
+    await eventually(lambda: dev.profile == "Default.rt4")
+    dev.set_polling(False)
+    await asyncio.sleep(0.3)
+    bridge.profile = "Sega/Mega Drive.rt4"
+    await asyncio.sleep(0.5)
+    assert dev.profile == "Default.rt4"

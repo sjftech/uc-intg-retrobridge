@@ -1,10 +1,20 @@
-"""A RetroTINK-4K behind a Retro-Bridge: command queue and power state."""
+"""A RetroTINK-4K behind a Retro-Bridge: command queue, state and profiles."""
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
 
-from retrobridge import BridgeError, NoReply, RetroBridge
+from retrobridge import (
+    BridgeBusy,
+    BridgeError,
+    LinkDown,
+    NoReply,
+    RetroBridge,
+    Unreachable,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -12,33 +22,87 @@ _LOG = logging.getLogger(__name__)
 # hold it up. After this long the job carries on in the background.
 RESPONSE_WAIT_S = 3.0
 MAX_QUEUE = 16
+# How long to keep trying to wake while another app is using the RetroTINK.
+WAKE_RETRY_S = 10.0
+POLL_S = 15.0
+# After a button press, look for a changed profile once things have settled.
+SETTLE_S = 2.0
+
+READY = "Ready"
+ASLEEP = "Asleep"
+WAKING = "Starting up"
+BUSY = "In use by another app"
+NO_LINK = "RetroTINK not connected"
+OFFLINE = "Retro-Bridge offline"
+
+PROFILE_ROOT = "/profile"
 
 
 class CommandRefused(BridgeError):
-    """The RetroTINK answered, but does not know the command."""
+    """The RetroTINK answered, but could not do it."""
 
 
 class QueueFull(BridgeError):
     """Too many commands are already waiting."""
 
 
-Job = Callable[[], Awaitable[None]]
+@dataclass
+class Listing:
+    """One folder of the SD card. Paths are relative to /profile."""
+
+    folder: str
+    folders: list[str]
+    profiles: list[str]
+
+
+Job = Callable[[], Awaitable[Any]]
+
+
+def profile_name(path: str) -> str:
+    """'Sega/Saturn RGB.rt4' -> 'Saturn RGB'."""
+    return re.sub(r"\.rt4$", "", path.rsplit("/", 1)[-1], flags=re.IGNORECASE)
+
+
+def parent(path: str) -> str:
+    """'Sega/Saturn.rt4' -> 'Sega', 'Sega' -> ''."""
+    return path.rpartition("/")[0]
 
 
 class Device:
-    """Runs jobs for one RetroTINK strictly in order."""
+    """Runs jobs for one RetroTINK strictly in order and tracks its state."""
 
-    def __init__(self, bridge: RetroBridge, on_power: Callable[[bool], None]):
+    def __init__(
+        self,
+        bridge: RetroBridge,
+        on_change: Callable[["Device"], None],
+        start_folder: str = "",
+    ):
         self.bridge = bridge
-        self._on_power = on_power
+        self.awake: bool | None = None
+        self.status = ""
+        self.profile = ""
+        self.input = ""
+        self.start_folder = start_folder
+        self.listing: Listing | None = None
+
+        self._on_change = on_change
         self._queue: asyncio.Queue[tuple[Job, asyncio.Future]] = asyncio.Queue(MAX_QUEUE)
         self._waking = False
         self._refresh_pending = False
-        self._worker = asyncio.get_running_loop().create_task(self._run())
+        self._polling = asyncio.Event()
+        self._settle: asyncio.TimerHandle | None = None
+        self._loop = asyncio.get_running_loop()
+        self._tasks = [
+            self._loop.create_task(self._run()),
+            self._loop.create_task(self._poll()),
+        ]
 
     async def close(self) -> None:
-        self._worker.cancel()
-        await asyncio.gather(self._worker, return_exceptions=True)
+        if self._settle:
+            self._settle.cancel()
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
         self._fail_queued(BridgeError("Integration was reconfigured"))
         await self.bridge.close()
 
@@ -67,18 +131,62 @@ class Device:
                 if i:
                     await asyncio.sleep(delay_s)
                 await self._do_send(command)
+            self._refresh_later()
 
         await self._submit(job, wait=not self._waking)
 
+    async def load_profile(self, path: str) -> None:
+        await self._submit(lambda: self._do_load(path), wait=not self._waking)
+
+    async def run_scene(self, path: str, switch: Job | None = None) -> None:
+        """Wake the RetroTINK if needed, select its source, load a profile."""
+
+        async def job():
+            steps = [self._do_wake()] + ([switch()] if switch else [])
+            results = await asyncio.gather(*steps, return_exceptions=True)
+            if isinstance(results[0], BaseException):
+                raise results[0]
+            await self._do_load(path)
+            # The profile is still worth loading if only the switch failed.
+            if switch and isinstance(results[1], BaseException):
+                raise BridgeError(str(results[1]))
+
+        await self._submit(job, wait=not self._waking)
+
+    async def browse(self, folder: str, timeout: float = RESPONSE_WAIT_S) -> Listing:
+        """List a folder. Raises if it takes longer than `timeout`."""
+        future = self._enqueue(lambda: self._do_list(folder))
+        done, _ = await asyncio.wait({future}, timeout=timeout)
+        if not done:
+            future.cancel()
+            raise NoReply("The RetroTINK took too long to list its profiles")
+        return future.result()
+
+    async def open_folder(self, folder: str) -> None:
+        """Show another folder in the profile list."""
+        self.listing = await self.browse(folder)
+        self._on_change(self)
+
+    def reset_folder(self) -> None:
+        """Go back to the favourites folder, and read it again when possible."""
+        self.listing = None
+
+    def set_polling(self, on: bool) -> None:
+        if on:
+            self._polling.set()
+            self.refresh()
+        else:
+            self._polling.clear()
+
     def refresh(self) -> None:
-        """Ask the RetroTINK whether it is awake and publish the answer."""
-        if self._refresh_pending or self._queue.full():
+        """Read the state from the RetroTINK when nothing else is waiting."""
+        if self._refresh_pending or self._waking or self._queue.full():
             return
         self._refresh_pending = True
 
         async def job():
             self._refresh_pending = False
-            await self._is_awake()
+            await self._do_refresh()
 
         self._enqueue(job)
 
@@ -86,15 +194,26 @@ class Device:
 
     async def _do_wake(self) -> None:
         self._waking = True
+        if not self.awake:
+            self._update(status=WAKING)
+        deadline = self._loop.time() + WAKE_RETRY_S
         try:
-            await self.bridge.wake()
+            while True:
+                try:
+                    await self.bridge.wake()
+                    break
+                except BridgeBusy:
+                    if self._loop.time() > deadline:
+                        raise
+                    await asyncio.sleep(0.5)
         except BridgeError as e:
             # Whatever was queued up for after the wake can't work now.
             self._fail_queued(e)
             raise
         finally:
             self._waking = False
-        self._on_power(True)
+        self._update(awake=True, status=READY)
+        self._refresh_later()
 
     async def _do_sleep(self, known_awake: bool = False) -> None:
         # Only an awake unit may get "remote pwr": check instead of assuming.
@@ -105,7 +224,7 @@ class Device:
         except NoReply:
             if await self._is_awake():
                 raise
-        self._on_power(False)
+        self._update(awake=False)
 
     async def _do_send(self, command: str) -> None:
         try:
@@ -118,6 +237,83 @@ class Device:
             return
         if "Bad Command" in reply:
             raise CommandRefused(f"RetroTINK replied: {reply}")
+        self._update(awake=True)
+
+    async def _do_load(self, path: str) -> None:
+        # Can be slow if the output has to resync.
+        reply = await self.bridge.send(f"prof load {path}", timeout_ms=10000)
+        if "prof load ok" not in reply:
+            raise CommandRefused(f"Could not load '{path}': {reply}")
+        self._update(awake=True, profile=path)
+        self._refresh_later()
+
+    async def _do_list(self, folder: str) -> Listing:
+        path = f"{PROFILE_ROOT}/{folder}".rstrip("/")
+        ends = ("ls end", "ls err", "ls:", "Bad Command")
+        lines = await self.bridge.read_lines(f"ls {path}", ends)
+        if folder and not lines[-1].startswith("ls end"):
+            # Some tools use paths relative to /profile here, as "prof load" does.
+            lines = await self.bridge.read_lines(f"ls {folder}", ends)
+        if not lines[-1].startswith("ls end"):
+            raise CommandRefused(f"Could not list '{path}': {lines[-1]}")
+        folders, profiles = [], []
+        for line in lines:
+            match = re.match(r"ent t=([FD]) .*?\bnm=(.+)$", line)
+            if not match or match[2].startswith("."):
+                continue
+            entry = f"{folder}/{match[2]}".lstrip("/")
+            if match[1] == "D":
+                folders.append(entry)
+            elif entry.lower().endswith(".rt4"):
+                profiles.append(entry)
+        return Listing(
+            folder, sorted(folders, key=str.lower), sorted(profiles, key=str.lower)
+        )
+
+    async def _do_refresh(self) -> None:
+        """Update everything we show. Failures only change the status."""
+        try:
+            if self.awake is False:
+                # Most likely still asleep: one short question is enough.
+                try:
+                    await self.bridge.send(
+                        "ver", completion="idle_gap", timeout_ms=500, background=True
+                    )
+                except NoReply:
+                    self._update(awake=False)
+                    return
+            try:
+                reply = await self.bridge.send(
+                    "prof get", completion="idle_gap", background=True
+                )
+            except NoReply:
+                if not await self._is_awake():
+                    return
+                reply = ""
+            if match := re.search(r"prof loaded=1\b.*?\bfile=(.+)", reply):
+                self.profile = match[1].strip()
+            elif "prof loaded=0" in reply:
+                self.profile = ""
+            reply = await self.bridge.send("input", completion="idle_gap", background=True)
+            if match := re.search(r"input=\d+ (.+?) ic=", reply):
+                self.input = match[1]
+            self._update(awake=True)
+            if self.listing is None:
+                await self._first_listing()
+        except BridgeError as e:
+            _LOG.debug("%s: refresh: %s", self.bridge.host, e)
+            self._note(e)
+
+    async def _first_listing(self) -> None:
+        try:
+            self.listing = await self._do_list(self.start_folder)
+        except CommandRefused as e:
+            _LOG.warning("%s: %s", self.bridge.host, e)
+            # The folder is gone. An empty root stops us asking every time.
+            self.listing = Listing("", [], [])
+            if self.start_folder:
+                self.listing = await self._do_list("")
+        self._on_change(self)
 
     async def _is_awake(self) -> bool:
         """An awake RetroTINK answers 'ver'; a sleeping one says nothing."""
@@ -129,13 +325,52 @@ class Device:
                 break
             except NoReply:
                 continue
-        self._on_power(awake)
+        self._update(awake=awake)
         return awake
+
+    # -- state --------------------------------------------------------------
+
+    def _update(self, *, awake: bool | None = None, status: str = "",
+                profile: str | None = None) -> None:
+        if awake is not None:
+            self.awake = awake
+            status = status or (READY if awake else ASLEEP)
+        if status and status != self.status:
+            _LOG.info("%s: %s", self.bridge.host, status)
+            self.status = status
+        if profile is not None:
+            self.profile = profile
+        self._on_change(self)
+
+    def _note(self, error: BridgeError) -> None:
+        """Show why something failed."""
+        for kind, status in (
+            (Unreachable, OFFLINE),
+            (LinkDown, NO_LINK),
+            (BridgeBusy, BUSY),
+        ):
+            if isinstance(error, kind):
+                self._update(status=status)
+                return
+        if self.status == WAKING:
+            self._update(awake=False)
+
+    def _refresh_later(self) -> None:
+        if self._settle:
+            self._settle.cancel()
+        self._settle = self._loop.call_later(SETTLE_S, self.refresh)
+
+    async def _poll(self) -> None:
+        while True:
+            await self._polling.wait()
+            await asyncio.sleep(POLL_S)
+            if self._polling.is_set() and self._queue.empty():
+                self.refresh()
 
     # -- queue --------------------------------------------------------------
 
     def _enqueue(self, job: Job) -> asyncio.Future:
-        future = asyncio.get_running_loop().create_future()
+        future = self._loop.create_future()
         # Retrieve the result, so a background failure isn't reported twice.
         future.add_done_callback(lambda f: f.cancelled() or f.exception())
         try:
@@ -166,16 +401,24 @@ class Device:
     async def _run(self) -> None:
         while True:
             job, future = await self._queue.get()
+            if future.cancelled():
+                continue
+            result, error = None, None
             try:
-                await job()
+                result = await job()
             except asyncio.CancelledError:
                 future.cancel()
                 raise
             except BridgeError as e:
                 _LOG.error("%s: %s", self.bridge.host, e)
-                future.set_exception(e)
+                error = e
+                self._note(e)
             except Exception as e:  # pylint: disable=broad-exception-caught
                 _LOG.exception("%s: unexpected error", self.bridge.host)
-                future.set_exception(BridgeError(str(e)))
+                error = BridgeError(str(e))
+            if future.done():  # The caller stopped waiting.
+                continue
+            if error:
+                future.set_exception(error)
             else:
-                future.set_result(None)
+                future.set_result(result)

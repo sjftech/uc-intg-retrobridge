@@ -1,6 +1,6 @@
 {
   "driver_id": "retrobridge_rt4k",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "min_core_api": "0.20.0",
   "name": { "en": "RetroTINK-4K (Retro-Bridge)" },
   "description": { "en": "Control RetroTINK-4K Pro and CE scalers over Wi-Fi with Retro-Bridge" },
@@ -15,7 +15,7 @@
         "field": {
           "label": {
             "value": {
-              "en": "Each RetroTINK-4K needs its own Retro-Bridge, already connected to your Wi-Fi. Have their IP addresses ready. A fixed IP address (DHCP reservation) for each one is recommended."
+              "en": "Each RetroTINK-4K needs its own Retro-Bridge, already connected to your Wi-Fi. Have their IP addresses ready, plus the address of your Games Care RGB Switch if you have one. Turn the RetroTINK on if you want to add consoles. A fixed IP address (DHCP reservation) for each one is recommended.\n\nOn a phone, add a space after anything you type, or the last part may be lost."
             }
           }
         }
