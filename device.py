@@ -31,19 +31,22 @@ SETTLE_S = 2.0
 
 # Seconds between steps while a direction is held: at first, and at full speed.
 # "steady" is as fast as the RetroTINK answers, with a short pause after each step.
-# "staged" starts like that, and then takes bigger and bigger jumps.
+# "staged" starts like that, and then gets faster and faster.
 HOLD_SPEEDS = {
     "slow": (0.24, 0.16), "medium": (0.18, 0.10), "steady": (0.0, 0.0), "staged": (0.0, 0.0),
 }
-# (seconds held, steps per jump)
-HOLD_STAGES = ((3.5, 5), (2.0, 3), (1.0, 2), (0.0, 1))
-# Silence after which all the answers to a jump must be in.
-JUMP_IDLE_MS = 50
+# (seconds held, how many times the first speed)
+HOLD_STAGES = ((3.5, 5), (2.0, 3), (1.0, 2))
+# The faster stages have the next commands waiting at the bridge already, which
+# saves the time on the network. The RetroTINK doesn't take several commands in
+# one go, and the bridge queues 4 at most.
+HOLD_OVERLAP = 3
 HOLD_PAUSE_S = 0.0375
 HOLD_RAMP_S = 1.5
 # The Remote doesn't say when a button is released: its key repeat just stops.
-HOLD_GAP_MAX_S = 0.25
-HOLD_GAP_MIN_S = 0.08
+HOLD_TICK_S = 0.25  # Assumed time between key repeats, until we've seen some.
+HOLD_LATE = 1.1  # No more steps if the next key repeat is this late...
+HOLD_END_S = 0.4  # ...and the hold is over after this long.
 
 READY = "Ready"
 ASLEEP = "Asleep"
@@ -79,7 +82,7 @@ class Hold:
     command: str
     started: float
     last_seen: float
-    gap: float = HOLD_GAP_MAX_S  # Without a key repeat for this long, it's over.
+    tick: float = HOLD_TICK_S  # Time between key repeats.
 
 
 Job = Callable[[], Awaitable[Any]]
@@ -113,8 +116,7 @@ class Device:
         self.start_folder = ""
         self.hold_speed = "staged"
         self._hold: Hold | None = None
-        self._ended_hold: Hold | None = None
-        self._short_jumps = 0  # Jumps in a row that weren't fully acknowledged.
+        self._step_s = 0.08  # How long one unhurried step takes.
         self.listing: Listing | None = None
 
         self._on_change = on_change
@@ -159,7 +161,7 @@ class Device:
         await self._submit(job)
 
     async def press(self, commands: list[str], delay_s: float = 0.05) -> None:
-        self._hold = self._ended_hold = None  # A new press ends a hold at once.
+        self._hold = None  # A new press ends a hold at once.
         loads_profile = any(re.fullmatch(r"remote prof\d+", c) for c in commands)
 
         async def job():
@@ -181,22 +183,17 @@ class Device:
         """
         now, hold = self._loop.time(), self._hold
         if hold and hold.command == command:
-            seen = now - hold.last_seen
-            hold.gap = max(HOLD_GAP_MIN_S, min(hold.gap, seen * 1.3))
+            hold.tick = min(HOLD_TICK_S, now - hold.last_seen)
             hold.last_seen = now
             return
         if self._waking:
             return
         hold = Hold(command, now, now)
-        # A hiccup in the key repeat shouldn't send us back to the first stage.
-        ended = self._ended_hold
-        if ended and ended.command == command and now - ended.last_seen < 0.5:
-            hold.started = ended.started
         self._enqueue(lambda: self._do_hold(hold))
         self._hold = hold
 
     def release(self) -> None:
-        self._hold = self._ended_hold = None
+        self._hold = None
 
     async def load_profile(self, path: str) -> None:
         await self._submit(lambda: self._do_load(path), wait=not self._waking)
@@ -303,45 +300,65 @@ class Device:
         self._update(awake=True)
 
     async def _do_hold(self, hold: Hold) -> None:
-        first, full = HOLD_SPEEDS.get(self.hold_speed, HOLD_SPEEDS["steady"])
+        steps: list[float] = []  # When each step was sent.
+        pending: set[asyncio.Task] = set()
         try:
             while self._hold is hold:
-                start = self._loop.time()
-                if start - hold.last_seen > hold.gap:
+                now = self._loop.time()
+                silence = now - hold.last_seen
+                if silence > HOLD_END_S:
                     break
-                await self._do_jump(hold.command, self._jump_size(start - hold.started))
-                ramp = min(1.0, (start - hold.started) / HOLD_RAMP_S)
-                interval = first + (full - first) * ramp
-                await asyncio.sleep(max(HOLD_PAUSE_S, start + interval - self._loop.time()))
+                if silence > hold.tick * HOLD_LATE:
+                    await asyncio.sleep(0.005)  # Released, or just a hiccup.
+                    continue
+                for task in [t for t in pending if t.done()]:
+                    pending.remove(task)
+                    task.result()  # Raises if the step failed.
+
+                factor = self._hold_factor(now - hold.started)
+                if factor == 1:
+                    steps.append(now)
+                    await self._do_send(hold.command)
+                    await asyncio.sleep(self._pause_after(hold, now))
+                    took = self._loop.time() - now
+                    self._step_s += (min(took, 0.3) - self._step_s) * 0.2
+                elif len(pending) >= HOLD_OVERLAP:
+                    await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                else:
+                    steps.append(now)
+                    pending.add(self._loop.create_task(self._do_send(hold.command)))
+                    await asyncio.sleep(self._step_s / factor)
         finally:
             if self._hold is hold:
-                self._hold, self._ended_hold = None, hold
+                self._hold = None
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            self._log_hold(steps)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
-    def _jump_size(self, held_s: float) -> int:
-        if self.hold_speed != "staged" or self._short_jumps >= 2:
+    def _hold_factor(self, held_s: float) -> int:
+        if self.hold_speed != "staged":
             return 1
-        return next(steps for since, steps in HOLD_STAGES if held_s >= since)
+        return next((factor for since, factor in HOLD_STAGES if held_s >= since), 1)
 
-    async def _do_jump(self, command: str, steps: int) -> None:
-        """Take several steps in one go, if the RetroTINK can keep up."""
-        if steps == 1:
-            await self._do_send(command)
+    def _pause_after(self, hold: Hold, sent: float) -> float:
+        first, full = HOLD_SPEEDS.get(self.hold_speed, HOLD_SPEEDS["steady"])
+        ramp = min(1.0, (sent - hold.started) / HOLD_RAMP_S)
+        interval = first + (full - first) * ramp
+        return max(HOLD_PAUSE_S, sent + interval - self._loop.time())
+
+    def _log_hold(self, steps: list[float]) -> None:
+        """Log the speeds reached: they depend on the network and the RetroTINK."""
+        if len(steps) < 5:
             return
-        try:
-            reply = await self.bridge.send(
-                "\r\n".join([command] * steps), completion="idle_gap", idle_ms=JUMP_IDLE_MS
-            )
-        except NoReply:
-            if not await self._is_awake():
-                raise
-            reply = ""
-        # Never resend: missing steps don't matter here, but extra ones would.
-        if reply.count("Serial Remote") >= steps:
-            self._short_jumps = 0
-            return
-        self._short_jumps += 1
-        if self._short_jumps == 2:
-            _LOG.warning("%s: can't take several steps at once", self.bridge.host)
+        counts: dict[int, int] = {}
+        for step in steps:
+            second = int(step - steps[0])
+            counts[second] = counts.get(second, 0) + 1
+        speeds = ", ".join(str(counts.get(s, 0)) for s in range(max(counts) + 1))
+        _LOG.info("%s: held for %.1f s, steps in each second: %s",
+                  self.bridge.host, steps[-1] - steps[0], speeds)
 
     async def _do_load(self, path: str) -> None:
         # Can be slow if the output has to resync.

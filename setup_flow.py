@@ -150,7 +150,7 @@ class SetupFlow:
             case "hold":
                 self._next = self._on_hold_speed
                 speeds = {
-                    "staged": "Bigger jumps the longer you hold",
+                    "staged": "Faster the longer you hold",
                     "steady": "Fast and steady",
                     "medium": "Medium",
                     "slow": "Slow",

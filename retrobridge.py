@@ -94,7 +94,6 @@ class RetroBridge:
         completion: str = "first_reply_line",
         timeout_ms: int = 1000,
         background: bool = False,
-        idle_ms: int = 30,
     ) -> str:
         """
         Send one serial command and return the RetroTINK's reply.
@@ -103,8 +102,6 @@ class RetroBridge:
         command may already have run.
         """
         query = f"completion={completion}&timeout_ms={timeout_ms}"
-        if completion == "idle_gap":
-            query += f"&idle_ms={idle_ms}"
         if background:
             query += "&priority=background"
         status, headers, body = await self._client_request(

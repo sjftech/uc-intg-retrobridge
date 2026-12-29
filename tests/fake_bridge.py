@@ -17,9 +17,11 @@ class FakeBridge:
         self.unknown = set()
         self.received = []  # Serial lines that reached an awake RT4K, except ver.
         self.vers = 0
-        self.jumps = []
-        self.latency = 0
-        self.takes_bursts = True
+        self.latency = 0  # Of the serial link, one command at a time.
+        self.network = 0
+        self.serial = asyncio.Lock()
+        self.queued = 0
+        self.times = []
         self.wake_busy = 0  # How many wakes to refuse.
         self.profile = "Sega/Saturn RGB.rt4"
         self.input = "HDMI"
@@ -106,14 +108,7 @@ class FakeBridge:
         body = await request.read()
         assert body.endswith(b"\r\n")
         command = body.decode().strip()
-        steps = command.split("\r\n")
-        if self.awake and len(steps) > 1:
-            taken = steps if self.takes_bursts else steps[:1]
-            await asyncio.sleep(self.latency * len(taken))
-            self.received += taken
-            self.jumps.append(len(steps))
-            return self._result(200, "complete", "".join(
-                f"[COM] Serial Remote: {x.split()[-1]}\r\n" for x in taken))
+        assert "\n" not in command, "one command at a time"
         if not self.awake:
             await asyncio.sleep(int(request.query["timeout_ms"]) / 1000)
             return self._result(504, "timeout")
@@ -126,8 +121,15 @@ class FakeBridge:
             return self._result(200, "complete", f"[COM] {text}\r\n")
         if command == "input":
             return self._result(200, "complete", f"[COM] input=0 {self.input} ic=2 model=0\r\n")
-        await asyncio.sleep(self.latency)
-        self.received.append(command)
+        if self.queued >= 4:
+            return web.json_response({"error": "queue_full"}, status=429)
+        self.queued += 1
+        await asyncio.sleep(self.network)
+        async with self.serial:
+            await asyncio.sleep(self.latency)
+            self.received.append(command)
+            self.times.append(asyncio.get_running_loop().time())
+        self.queued -= 1
         if command.startswith("prof load "):
             path = command.removeprefix("prof load ")
             folder, _, name = path.rpartition("/")

@@ -33,8 +33,8 @@ GitHub Actions builds the package for the Remote. Run **Build and Release** from
 the Actions tab, or push a tag to create a release:
 
 ```bash
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.5.1
+git push origin v0.5.1
 ```
 
 An artifact downloaded from the Actions tab is a `.zip`. Extract it and upload
@@ -104,9 +104,10 @@ integration with separate entities, but the command names are the same.
   its Auto mode.
 - **Button presses** wait for the RetroTINK's acknowledgement and are never
   sent twice.
-- **Held arrow buttons** jump further the longer you hold them: 2 steps at a time
-  after 1 second, 3 after 2 seconds and 5 after 3.5 seconds. They stop when you let
-  go. Setup has steady speeds too. Other buttons act once, however long you hold them.
+- **Held arrow buttons** speed up the longer you hold them: to 2 times the speed
+  after 1 second, 3 times after 2 seconds and 5 times after 3.5 seconds, as far as
+  the RetroTINK can keep up. They stop when you let go. Setup has steady speeds too.
+  Other buttons act once, however long you hold them.
 - **Busy bridge:** if another app is transferring a file, a command is retried
   for up to 2 seconds and then reported as failed.
 
