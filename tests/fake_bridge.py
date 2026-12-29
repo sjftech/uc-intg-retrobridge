@@ -17,6 +17,7 @@ class FakeBridge:
         self.unknown = set()
         self.received = []  # Serial lines that reached an awake RT4K, except ver.
         self.vers = 0
+        self.latency = 0
         self.wake_busy = 0  # How many wakes to refuse.
         self.profile = "Sega/Saturn RGB.rt4"
         self.input = "HDMI"
@@ -115,6 +116,7 @@ class FakeBridge:
             return self._result(200, "complete", f"[COM] {text}\r\n")
         if command == "input":
             return self._result(200, "complete", f"[COM] input=0 {self.input} ic=2 model=0\r\n")
+        await asyncio.sleep(self.latency)
         self.received.append(command)
         if command.startswith("prof load "):
             path = command.removeprefix("prof load ")

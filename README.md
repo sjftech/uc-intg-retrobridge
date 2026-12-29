@@ -5,9 +5,6 @@ Controls the RetroTINK-4K Pro and CE through
 Care RGB Switch and the mute of a Denon receiver. The Remote talks straight to
 each device over the network. Home Assistant isn't needed.
 
-> **Status:** basic control works on a real RetroTINK-4K. Everything added since
-> is also tested against simulated devices.
-
 ## What you get
 
 | Entity | Purpose |
@@ -36,8 +33,8 @@ GitHub Actions builds the package for the Remote. Run **Build and Release** from
 the Actions tab, or push a tag to create a release:
 
 ```bash
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.4.1
+git push origin v0.4.1
 ```
 
 An artifact downloaded from the Actions tab is a `.zip`. Extract it and upload
@@ -107,6 +104,8 @@ integration with separate entities, but the command names are the same.
   its Auto mode.
 - **Button presses** wait for the RetroTINK's acknowledgement and are never
   sent twice.
+- **Held arrow buttons** move fast and stop when you let go. Setup has slower
+  speeds too. Other buttons act once, however long you hold them.
 - **Busy bridge:** if another app is transferring a file, a command is retried
   for up to 2 seconds and then reported as failed.
 

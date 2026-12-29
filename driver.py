@@ -65,6 +65,10 @@ SCENES_ID = "consoles"
 SCART_ID = "scart_switch"
 BACK = "[Back]"
 OFF = "Off"
+# Held buttons that repeat. The others act once, however long they're held.
+HOLDABLE = {"UP", "DOWN", "LEFT", "RIGHT"}
+# A key repeat follows its button press, or the previous key repeat, within this time.
+HOLD_WINDOW_S = 1.5
 
 loop = asyncio.new_event_loop()
 api = ucapi.IntegrationAPI(loop)
@@ -76,6 +80,7 @@ _switch: scart.Switch | None = None
 _polling = True
 _chosen = ""  # The last choice made in the Consoles list.
 _background: set[asyncio.Task] = set()
+_last_press: dict[str, tuple[Any, float]] = {}  # Per remote: command and time.
 _sent: dict[str, dict[str, Any]] = {}  # What the Remote was last told, per entity.
 
 
@@ -112,6 +117,7 @@ async def apply_config(new: Config) -> None:
             _devices[device_id].set_polling(_polling)
         if host:
             device, folder = _devices[device_id], new.folders.get(device_id, "")
+            device.hold_speed = new.hold_speed
             if device.start_folder != folder:
                 device.start_folder = folder
                 device.reset_folder()
@@ -358,6 +364,21 @@ def _number(params: dict[str, Any], key: str, default: int, upper: int) -> int:
         return default
 
 
+def _is_key_repeat(entity_id: str, name: Any, params: dict[str, Any]) -> bool:
+    """
+    Tell a held button from a command that should run several times.
+
+    For a held button the Remote sends the command once, and after 600 ms again
+    and again with "repeat: 4". It doesn't say so when the button is released.
+    """
+    if _number(params, "repeat", 1, 100) < 3 or "delay" in params:
+        return False
+    if params.get("press") is True:
+        return True
+    last, when = _last_press.get(entity_id, (None, 0.0))
+    return name == last and loop.time() - when < HOLD_WINDOW_S
+
+
 async def _on_remote(
     entity: ucapi.Remote, cmd_id: str, params: dict[str, Any] | None, **_: Any
 ) -> ucapi.StatusCodes:
@@ -365,6 +386,29 @@ async def _on_remote(
     if device is None:
         return ucapi.StatusCodes.NOT_FOUND
     params = params or {}
+    if cmd_id == "stop_send":
+        device.release()
+        return ucapi.StatusCodes.OK
+
+    name = params.get("command") if cmd_id == remote.Commands.SEND_CMD else cmd_id
+    if _is_key_repeat(entity.id, name, params):
+        _last_press[entity.id] = (name, loop.time())
+        if name in HOLDABLE:
+            try:
+                device.hold(COMMAND_MAP[name])
+            except QueueFull:
+                return ucapi.StatusCodes.SERVICE_UNAVAILABLE
+        return ucapi.StatusCodes.OK
+    try:
+        return await _run_remote_command(entity, device, cmd_id, params)
+    finally:
+        # Timed from the end, as key repeats wait while a command runs.
+        _last_press[entity.id] = (name, loop.time())
+
+
+async def _run_remote_command(
+    entity: ucapi.Remote, device: Device, cmd_id: str, params: dict[str, Any]
+) -> ucapi.StatusCodes:
 
     # Unwrap send_cmd / send_cmd_sequence into a list of command names.
     if cmd_id == remote.Commands.SEND_CMD:

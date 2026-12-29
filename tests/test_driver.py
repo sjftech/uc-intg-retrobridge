@@ -331,6 +331,9 @@ async def test_full_session(tmp_path):
         page = await r.answer(action="remove")
         page = await r.answer(scene=next(s["id"] for s in json.loads((tmp_path / "retrobridge_config.json").read_text())["scenes"] if s["name"] == "PS2"))
         assert "Removed PS2" in page["raw"]
+        await r.answer(action="hold")
+        page = await r.answer(speed="slow")
+        assert "Speed saved" in page["raw"]
         page = await r.answer(action="connections")
         assert pro.host in page["raw"] and ce.host in page["raw"]
         page = await r.answer(pro_host=pro.host, ce_host="", scart_host=switch.host)
@@ -345,6 +348,64 @@ async def test_full_session(tmp_path):
             await proc.wait()
         for fake in (pro, ce, switch, avr):
             await fake.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tick", [0.05, 0.1, 0.15])
+async def test_held_buttons(tmp_path, tick):
+    """What the Remote sends while a button is held, without waiting for answers."""
+    pro = await FakeBridge().start()
+    pro.latency = 0.03
+    (tmp_path / "retrobridge_config.json").write_text(json.dumps({"rt4k_pro": pro.host}))
+    proc, r = await start_driver(tmp_path)
+
+    async def send(**params):
+        r.id += 1
+        await r.ws.send(json.dumps({"kind": "req", "id": r.id, "msg": "entity_command",
+            "msg_data": {"entity_type": "remote", "entity_id": "rt4k_pro",
+                         "cmd_id": "send_cmd", "params": params}}))
+
+    async def hold(command, seconds):
+        await send(command=command)
+        await asyncio.sleep(0.6)
+        for _ in range(round(seconds / tick)):
+            await send(command=command, repeat=4)
+            await asyncio.sleep(tick)
+
+    try:
+        await r.req("subscribe_events", {"entity_ids": ["rt4k_pro"]})
+        await asyncio.sleep(1)
+        await hold("DOWN", 2)
+        moved = len(pro.received)
+        assert 22 <= moved <= 33  # As fast as before: 12 to 15 a second.
+        await asyncio.sleep(1)
+        assert len(pro.received) - moved <= 2  # Stops when released.
+
+        # Another button takes over straight away.
+        await hold("DOWN", 0.5)
+        pro.received.clear()
+        await send(command="OK")
+        await asyncio.sleep(0.5)
+        assert pro.received[-1] == "remote ok"
+        assert len(pro.received) <= 2
+
+        # Not a direction: once, however long it's held.
+        pro.received.clear()
+        await hold("MENU", 0.5)
+        await hold("PROFILE_NEXT", 0.5)
+        await asyncio.sleep(0.5)
+        assert pro.received[0] == "remote menu" and len(pro.received) == 2
+
+        # A deliberate repeat is still a repeat.
+        await asyncio.sleep(1.5)
+        pro.received.clear()
+        await send(command="DOWN", repeat=4)
+        await asyncio.sleep(0.8)
+        assert pro.received == ["remote down"] * 4
+    finally:
+        proc.terminate()
+        await proc.wait()
+        await pro.stop()
 
 
 @pytest.mark.asyncio

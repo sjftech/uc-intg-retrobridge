@@ -34,6 +34,7 @@ class Config:
     port_titles: list[str] = field(default_factory=list)  # As last read from the switch.
     port_names: dict[str, str] = field(default_factory=dict)  # For a switch without titles.
     extras: bool = False  # Also offer the switch and the sensors as entities.
+    hold_speed: str = "fast"  # See HOLD_SPEEDS in device.py.
     follow_switch: bool = True  # Load the profile when the switch changes by itself.
     denon_host: str = ""
     mute_s: int = 2

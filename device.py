@@ -29,6 +29,15 @@ POLL_S = 15.0
 # After a button press, look for a changed profile once things have settled.
 SETTLE_S = 2.0
 
+# Seconds between steps while a direction is held: at first, and at full speed.
+# "fast" is as fast as the RetroTINK answers, with a short pause after each step.
+HOLD_SPEEDS = {"slow": (0.24, 0.16), "medium": (0.18, 0.10), "fast": (0.0, 0.0)}
+HOLD_PAUSE_S = 0.0375
+HOLD_RAMP_S = 1.5
+# The Remote doesn't say when a button is released: its key repeat just stops.
+HOLD_GAP_MAX_S = 0.25
+HOLD_GAP_MIN_S = 0.08
+
 READY = "Ready"
 ASLEEP = "Asleep"
 WAKING = "Starting up"
@@ -54,6 +63,16 @@ class Listing:
     folder: str
     folders: list[str]
     profiles: list[str]
+
+
+@dataclass
+class Hold:
+    """A direction button that is being held down."""
+
+    command: str
+    started: float
+    last_seen: float
+    gap: float = HOLD_GAP_MAX_S  # Without a key repeat for this long, it's over.
 
 
 Job = Callable[[], Awaitable[Any]]
@@ -85,6 +104,8 @@ class Device:
         self.other_profile = ""  # The one before, to compare with.
         self.input = ""
         self.start_folder = ""
+        self.hold_speed = "fast"
+        self._hold: Hold | None = None
         self.listing: Listing | None = None
 
         self._on_change = on_change
@@ -129,6 +150,7 @@ class Device:
         await self._submit(job)
 
     async def press(self, commands: list[str], delay_s: float = 0.05) -> None:
+        self._hold = None  # A new press ends a hold at once.
         loads_profile = any(re.fullmatch(r"remote prof\d+", c) for c in commands)
 
         async def job():
@@ -140,6 +162,28 @@ class Device:
             self._refresh_later()
 
         await self._submit(job, wait=not self._waking)
+
+    def hold(self, command: str) -> None:
+        """
+        Note that a button is still held. Call this for each key repeat.
+
+        The steps are paced here. Running something for every key repeat would
+        pile up faster than the RetroTINK can take it, and go on after the release.
+        """
+        now, hold = self._loop.time(), self._hold
+        if hold and hold.command == command:
+            seen = now - hold.last_seen
+            hold.gap = max(HOLD_GAP_MIN_S, min(hold.gap, seen * 1.3))
+            hold.last_seen = now
+            return
+        if self._waking:
+            return
+        hold = Hold(command, now, now)
+        self._enqueue(lambda: self._do_hold(hold))
+        self._hold = hold
+
+    def release(self) -> None:
+        self._hold = None
 
     async def load_profile(self, path: str) -> None:
         await self._submit(lambda: self._do_load(path), wait=not self._waking)
@@ -244,6 +288,21 @@ class Device:
         if "Bad Command" in reply:
             raise CommandRefused(f"RetroTINK replied: {reply}")
         self._update(awake=True)
+
+    async def _do_hold(self, hold: Hold) -> None:
+        first, full = HOLD_SPEEDS.get(self.hold_speed, HOLD_SPEEDS["fast"])
+        try:
+            while self._hold is hold:
+                start = self._loop.time()
+                if start - hold.last_seen > hold.gap:
+                    break
+                await self._do_send(hold.command)
+                ramp = min(1.0, (start - hold.started) / HOLD_RAMP_S)
+                interval = first + (full - first) * ramp
+                await asyncio.sleep(max(HOLD_PAUSE_S, start + interval - self._loop.time()))
+        finally:
+            if self._hold is hold:
+                self._hold = None
 
     async def _do_load(self, path: str) -> None:
         # Can be slow if the output has to resync.
