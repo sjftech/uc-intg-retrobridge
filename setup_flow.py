@@ -149,7 +149,12 @@ class SetupFlow:
                 return self._names()
             case "hold":
                 self._next = self._on_hold_speed
-                speeds = {"slow": "Slow", "medium": "Medium", "fast": "Fast"}
+                speeds = {
+                    "staged": "Bigger jumps the longer you hold",
+                    "steady": "Fast and steady",
+                    "medium": "Medium",
+                    "slow": "Slow",
+                }
                 return _form(
                     "Held arrow buttons",
                     _choice("speed", "Speed", speeds, self._config.hold_speed),

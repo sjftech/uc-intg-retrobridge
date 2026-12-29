@@ -34,7 +34,7 @@ class Config:
     port_titles: list[str] = field(default_factory=list)  # As last read from the switch.
     port_names: dict[str, str] = field(default_factory=dict)  # For a switch without titles.
     extras: bool = False  # Also offer the switch and the sensors as entities.
-    hold_speed: str = "fast"  # See HOLD_SPEEDS in device.py.
+    hold_speed: str = "staged"  # See HOLD_SPEEDS in device.py.
     follow_switch: bool = True  # Load the profile when the switch changes by itself.
     denon_host: str = ""
     mute_s: int = 2
@@ -112,6 +112,9 @@ def load() -> Config:
             data = {"hosts": data}
         # Up to 0.3.0 they were always there, and may be in use.
         data.setdefault("extras", True)
+        # "fast" was the default in 0.4.1. It's called "steady" now.
+        if data.get("hold_speed") == "fast":
+            data["hold_speed"] = "staged"
         known = {f.name for f in fields(Config)}
         config = Config(**{k: v for k, v in data.items() if k in known})
         config.hosts = {k: v for k, v in config.hosts.items() if k in DEVICES and v}

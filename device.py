@@ -30,8 +30,15 @@ POLL_S = 15.0
 SETTLE_S = 2.0
 
 # Seconds between steps while a direction is held: at first, and at full speed.
-# "fast" is as fast as the RetroTINK answers, with a short pause after each step.
-HOLD_SPEEDS = {"slow": (0.24, 0.16), "medium": (0.18, 0.10), "fast": (0.0, 0.0)}
+# "steady" is as fast as the RetroTINK answers, with a short pause after each step.
+# "staged" starts like that, and then takes bigger and bigger jumps.
+HOLD_SPEEDS = {
+    "slow": (0.24, 0.16), "medium": (0.18, 0.10), "steady": (0.0, 0.0), "staged": (0.0, 0.0),
+}
+# (seconds held, steps per jump)
+HOLD_STAGES = ((3.5, 5), (2.0, 3), (1.0, 2), (0.0, 1))
+# Silence after which all the answers to a jump must be in.
+JUMP_IDLE_MS = 50
 HOLD_PAUSE_S = 0.0375
 HOLD_RAMP_S = 1.5
 # The Remote doesn't say when a button is released: its key repeat just stops.
@@ -104,8 +111,10 @@ class Device:
         self.other_profile = ""  # The one before, to compare with.
         self.input = ""
         self.start_folder = ""
-        self.hold_speed = "fast"
+        self.hold_speed = "staged"
         self._hold: Hold | None = None
+        self._ended_hold: Hold | None = None
+        self._short_jumps = 0  # Jumps in a row that weren't fully acknowledged.
         self.listing: Listing | None = None
 
         self._on_change = on_change
@@ -150,7 +159,7 @@ class Device:
         await self._submit(job)
 
     async def press(self, commands: list[str], delay_s: float = 0.05) -> None:
-        self._hold = None  # A new press ends a hold at once.
+        self._hold = self._ended_hold = None  # A new press ends a hold at once.
         loads_profile = any(re.fullmatch(r"remote prof\d+", c) for c in commands)
 
         async def job():
@@ -179,11 +188,15 @@ class Device:
         if self._waking:
             return
         hold = Hold(command, now, now)
+        # A hiccup in the key repeat shouldn't send us back to the first stage.
+        ended = self._ended_hold
+        if ended and ended.command == command and now - ended.last_seen < 0.5:
+            hold.started = ended.started
         self._enqueue(lambda: self._do_hold(hold))
         self._hold = hold
 
     def release(self) -> None:
-        self._hold = None
+        self._hold = self._ended_hold = None
 
     async def load_profile(self, path: str) -> None:
         await self._submit(lambda: self._do_load(path), wait=not self._waking)
@@ -290,19 +303,45 @@ class Device:
         self._update(awake=True)
 
     async def _do_hold(self, hold: Hold) -> None:
-        first, full = HOLD_SPEEDS.get(self.hold_speed, HOLD_SPEEDS["fast"])
+        first, full = HOLD_SPEEDS.get(self.hold_speed, HOLD_SPEEDS["steady"])
         try:
             while self._hold is hold:
                 start = self._loop.time()
                 if start - hold.last_seen > hold.gap:
                     break
-                await self._do_send(hold.command)
+                await self._do_jump(hold.command, self._jump_size(start - hold.started))
                 ramp = min(1.0, (start - hold.started) / HOLD_RAMP_S)
                 interval = first + (full - first) * ramp
                 await asyncio.sleep(max(HOLD_PAUSE_S, start + interval - self._loop.time()))
         finally:
             if self._hold is hold:
-                self._hold = None
+                self._hold, self._ended_hold = None, hold
+
+    def _jump_size(self, held_s: float) -> int:
+        if self.hold_speed != "staged" or self._short_jumps >= 2:
+            return 1
+        return next(steps for since, steps in HOLD_STAGES if held_s >= since)
+
+    async def _do_jump(self, command: str, steps: int) -> None:
+        """Take several steps in one go, if the RetroTINK can keep up."""
+        if steps == 1:
+            await self._do_send(command)
+            return
+        try:
+            reply = await self.bridge.send(
+                "\r\n".join([command] * steps), completion="idle_gap", idle_ms=JUMP_IDLE_MS
+            )
+        except NoReply:
+            if not await self._is_awake():
+                raise
+            reply = ""
+        # Never resend: missing steps don't matter here, but extra ones would.
+        if reply.count("Serial Remote") >= steps:
+            self._short_jumps = 0
+            return
+        self._short_jumps += 1
+        if self._short_jumps == 2:
+            _LOG.warning("%s: can't take several steps at once", self.bridge.host)
 
     async def _do_load(self, path: str) -> None:
         # Can be slow if the output has to resync.

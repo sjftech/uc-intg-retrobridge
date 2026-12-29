@@ -300,3 +300,44 @@ async def test_polling_can_be_paused(rig, monkeypatch):
     bridge.profile = "Sega/Mega Drive.rt4"
     await asyncio.sleep(0.5)
     assert dev.profile == "Default.rt4"
+
+
+async def hold(dev, seconds):
+    for _ in range(round(seconds / 0.1)):
+        dev.hold("remote down")
+        await asyncio.sleep(0.1)
+    await asyncio.sleep(0.6)
+
+
+async def test_holding_longer_jumps_further(rig):
+    bridge, dev, _ = rig
+    bridge.latency = 0.02
+    await hold(dev, 4.5)
+    assert sorted(set(bridge.jumps)) == [2, 3, 5] and bridge.jumps == sorted(bridge.jumps)
+    bridge.jumps.clear()
+    await dev.press(["remote down"])
+    await hold(dev, 0.8)
+    assert bridge.jumps == []  # Starts again from single steps.
+    dev.hold_speed = "steady"
+    await hold(dev, 1.5)
+    assert bridge.jumps == []
+
+
+async def test_falls_back_if_jumps_are_not_taken(rig):
+    bridge, dev, _ = rig
+    bridge.latency, bridge.takes_bursts = 0.02, False
+    await hold(dev, 2.5)
+    assert len(bridge.jumps) == 2
+    assert len(bridge.received) > 20
+
+
+async def test_hiccup_keeps_the_stage(rig):
+    bridge, dev, _ = rig
+    for _ in range(12):
+        dev.hold("remote down")
+        await asyncio.sleep(0.1)
+    await asyncio.sleep(0.25)
+    bridge.jumps.clear()
+    dev.hold("remote down")
+    await asyncio.sleep(0.1)
+    assert bridge.jumps

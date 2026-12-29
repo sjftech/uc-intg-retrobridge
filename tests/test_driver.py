@@ -377,9 +377,10 @@ async def test_held_buttons(tmp_path, tick):
         await asyncio.sleep(1)
         await hold("DOWN", 2)
         moved = len(pro.received)
-        assert 22 <= moved <= 33  # As fast as before: 12 to 15 a second.
+        assert 30 <= moved <= 48
+        assert set(pro.jumps) <= {2, 3}
         await asyncio.sleep(1)
-        assert len(pro.received) - moved <= 2  # Stops when released.
+        assert len(pro.received) - moved <= 3  # Stops when released.
 
         # Another button takes over straight away.
         await hold("DOWN", 0.5)
