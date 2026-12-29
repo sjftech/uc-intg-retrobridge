@@ -331,9 +331,6 @@ async def test_full_session(tmp_path):
         page = await r.answer(action="remove")
         page = await r.answer(scene=next(s["id"] for s in json.loads((tmp_path / "retrobridge_config.json").read_text())["scenes"] if s["name"] == "PS2"))
         assert "Removed PS2" in page["raw"]
-        await r.answer(action="hold")
-        page = await r.answer(speed="slow")
-        assert "Speed saved" in page["raw"]
         page = await r.answer(action="connections")
         assert pro.host in page["raw"] and ce.host in page["raw"]
         page = await r.answer(pro_host=pro.host, ce_host="", scart_host=switch.host)
@@ -375,19 +372,23 @@ async def test_held_buttons(tmp_path, tick):
     try:
         await r.req("subscribe_events", {"entity_ids": ["rt4k_pro"]})
         await asyncio.sleep(1)
-        await hold("DOWN", 2)
-        moved = len(pro.received)
-        assert 30 <= moved <= 60
-        await asyncio.sleep(1)
-        assert len(pro.received) - moved <= 5  # Stops when released.
+        await hold("RIGHT", 2)
+        await asyncio.sleep(1.2)
+        assert set(pro.received) == {"remote right"}
+        assert len(pro.received) % 10 == 1 and 31 <= len(pro.received) <= 81
 
         # Another button takes over straight away.
-        await hold("DOWN", 0.5)
-        pro.received.clear()
+        await hold("LEFT", 0.5)
         await send(command="OK")
         await asyncio.sleep(0.5)
         assert pro.received[-1] == "remote ok"
-        assert len(pro.received) <= 3
+
+        # Up and down move once, pressed or held.
+        for command in ("UP", "DOWN"):
+            pro.received.clear()
+            await hold(command, 1)
+            await asyncio.sleep(0.5)
+            assert pro.received == [f"remote {command.lower()}"]
 
         # Not a direction: once, however long it's held.
         pro.received.clear()

@@ -303,65 +303,59 @@ async def test_polling_can_be_paused(rig, monkeypatch):
 
 
 async def hold(dev, seconds, tick=0.15):
-    for _ in range(round(seconds / tick)):
-        dev.hold("remote down")
+    for _ in range(max(1, round(seconds / tick))):
+        dev.hold("remote right")
         await asyncio.sleep(tick)
 
 
-def per_second(bridge):
-    counts = [0] * 10
-    for when in bridge.times:
-        counts[int(when - bridge.times[0])] += 1
-    return counts
-
-
-async def test_holding_longer_goes_faster(rig):
+async def test_hold_jumps_by_ten(rig):
     bridge, dev, _ = rig
-    bridge.latency, bridge.network = 0.008, 0.03
-    await hold(dev, 4.8)
+    bridge.latency, bridge.network = 0.01, 0.02
+    await dev.press(["remote right"])
+    await hold(dev, 0.1)
+    await asyncio.sleep(1)
+    assert len(bridge.received) == 1 + 10
+    # Longer: more jumps, and always whole ones.
+    bridge.received.clear()
+    await hold(dev, 2.4)
     moved = len(bridge.received)
-    await asyncio.sleep(0.6)
-    assert len(bridge.received) - moved <= 4
-    speed = per_second(bridge)
-    assert speed[1] > speed[0] * 1.5 and speed[2] > speed[1] * 1.2
-    assert speed[4] > speed[0] * 3
-    # Each hold starts from the beginning.
-    bridge.times.clear()
-    await hold(dev, 0.9)
-    await asyncio.sleep(0.6)
-    assert per_second(bridge)[0] <= speed[0] + 3
-    # And "steady" stays the same.
-    dev.hold_speed = "steady"
-    bridge.times.clear()
-    await hold(dev, 2.9)
-    await asyncio.sleep(0.6)
-    speed = per_second(bridge)
-    assert abs(speed[2] - speed[0]) <= 4
+    await asyncio.sleep(1)
+    assert len(bridge.received) - moved <= 10
+    assert len(bridge.received) % 10 == 0 and 50 <= len(bridge.received) <= 100
 
 
 async def test_slow_retrotink_never_builds_a_backlog(rig):
     bridge, dev, _ = rig
     bridge.latency = 0.07
-    await hold(dev, 4.5)
+    await hold(dev, 3)
     moved = len(bridge.received)
-    await asyncio.sleep(1)
-    assert len(bridge.received) - moved <= 4
+    await asyncio.sleep(1.5)
+    assert len(bridge.received) - moved <= 10
+    assert len(bridge.received) % 10 == 0
 
 
-async def test_hiccup_keeps_the_stage(rig):
+async def test_another_button_cuts_a_jump_short(rig):
     bridge, dev, _ = rig
-    bridge.latency, bridge.network = 0.008, 0.03
-    await hold(dev, 2.4)
-    await asyncio.sleep(0.15)
-    bridge.times.clear()
-    await hold(dev, 0.6)
-    assert len(bridge.times) > 15
+    bridge.latency = 0.05
+    await hold(dev, 0.1)
+    await dev.press(["remote ok"])
+    assert bridge.received[-1] == "remote ok" and len(bridge.received) < 10
+
+
+async def test_release_finishes_the_jump(rig):
+    bridge, dev, _ = rig
+    bridge.latency = 0.03
+    await hold(dev, 0.1)
+    dev.release()
+    dev.release()
+    await asyncio.sleep(1)
+    assert len(bridge.received) == 10
 
 
 async def test_hold_stops_if_it_goes_to_sleep(rig):
     bridge, dev, states = rig
     bridge.latency = 0.01
-    await hold(dev, 1.5)
+    await hold(dev, 0.6)
     bridge.awake = False
     await hold(dev, 0.3)
     await eventually(lambda: states[-1] is False, 8)

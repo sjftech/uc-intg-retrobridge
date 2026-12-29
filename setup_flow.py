@@ -16,7 +16,7 @@ import ucapi
 import scart
 from config import DEVICES, Config, Scene
 from denon import Denon, DenonError
-from device import HOLD_SPEEDS, Device, Listing, parent, profile_name
+from device import Device, Listing, parent, profile_name
 from retrobridge import BridgeError, RetroBridge, normalise_host
 
 _LOG = logging.getLogger(__name__)
@@ -109,7 +109,6 @@ class SetupFlow:
             **({"remove": "Remove a console"} if scenes else {}),
             "folder": "Choose the favourites folder",
             **({"names": "Name the SCART inputs"} if self._can_name() else {}),
-            "hold": "Change the speed of held arrow buttons",
             "connections": "Change addresses and muting",
             "extras": (
                 "Hide the switch and status entities"
@@ -147,18 +146,6 @@ class SetupFlow:
                 )
             case "names" if self._can_name():
                 return self._names()
-            case "hold":
-                self._next = self._on_hold_speed
-                speeds = {
-                    "staged": "Faster the longer you hold",
-                    "steady": "Fast and steady",
-                    "medium": "Medium",
-                    "slow": "Slow",
-                }
-                return _form(
-                    "Held arrow buttons",
-                    _choice("speed", "Speed", speeds, self._config.hold_speed),
-                )
             case "extras":
                 new = copy.deepcopy(self._config)
                 new.extras = not new.extras
@@ -172,13 +159,6 @@ class SetupFlow:
                 return self._connections(self._config)
         self._next = None
         return ucapi.SetupComplete()
-
-    async def _on_hold_speed(self, values: dict[str, str]) -> ucapi.SetupAction:
-        new = copy.deepcopy(self._config)
-        if values.get("speed") in HOLD_SPEEDS:
-            new.hold_speed = values["speed"]
-            await self._save(new)
-        return self._menu("Speed saved.")
 
     async def _on_remove(self, values: dict[str, str]) -> ucapi.SetupAction:
         new = copy.deepcopy(self._config)

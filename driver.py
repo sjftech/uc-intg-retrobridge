@@ -65,8 +65,9 @@ SCENES_ID = "consoles"
 SCART_ID = "scart_switch"
 BACK = "[Back]"
 OFF = "Off"
-# Held buttons that repeat. The others act once, however long they're held.
-HOLDABLE = {"UP", "DOWN", "LEFT", "RIGHT"}
+# Held buttons that change values in jumps. The others act once, however long
+# they're held.
+HOLDABLE = {"LEFT", "RIGHT"}
 # A key repeat follows its button press, or the previous key repeat, within this time.
 HOLD_WINDOW_S = 1.5
 
@@ -117,7 +118,6 @@ async def apply_config(new: Config) -> None:
             _devices[device_id].set_polling(_polling)
         if host:
             device, folder = _devices[device_id], new.folders.get(device_id, "")
-            device.hold_speed = new.hold_speed
             if device.start_folder != folder:
                 device.start_folder = folder
                 device.reset_folder()
