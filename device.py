@@ -37,6 +37,10 @@ JUMP_PAUSE_S = 0.15  # Between jumps, to be able to stop at the right one.
 # network. The RetroTINK doesn't take several commands in one go, and the bridge
 # queues 4 at most.
 HOLD_OVERLAP = 3
+# Some settings take the RetroTINK much longer per step. For those, don't line
+# commands up, and don't finish a jump after the release if that takes this long.
+SLOW_STEP_S = 0.08
+FINISH_JUMP_S = 0.5
 # The Remote doesn't say when a button is released: its key repeat just stops.
 HOLD_TICK_S = 0.25  # Assumed time between key repeats, until we've seen some.
 HOLD_LATE = 1.1  # No more jumps if the next key repeat is this late...
@@ -299,7 +303,7 @@ class Device:
                 silence = self._loop.time() - hold.last_seen
                 if silence > HOLD_END_S:
                     break
-                if silence > hold.tick * HOLD_LATE:
+                if self._released(hold):
                     await asyncio.sleep(0.005)  # Released, or just a hiccup.
                     continue
                 if not jumps:
@@ -314,18 +318,32 @@ class Device:
             if self._hold is hold:
                 self._hold = None
 
-    async def _do_jump(self, hold: Hold) -> None:
-        """Take a fixed number of steps. Another button cuts it short."""
-        left = JUMP_STEPS
+    def _released(self, hold: Hold) -> bool:
+        """The key repeat is late, so the button was most likely released."""
+        return self._loop.time() - hold.last_seen > hold.tick * HOLD_LATE
 
-        async def lane():
-            nonlocal left
+    async def _do_jump(self, hold: Hold) -> None:
+        """
+        Take a fixed number of steps.
+
+        Another button cuts it short, and so does a release if the steps are slow.
+        """
+        left, done, start = JUMP_STEPS, 0, self._loop.time()
+
+        async def lane(first: bool):
+            nonlocal left, done
             while left and self._hold is hold:
+                step_s = (self._loop.time() - start) / done if done else 0.0
+                if step_s > SLOW_STEP_S and not first:
+                    return
+                if left * step_s > FINISH_JUMP_S and self._released(hold):
+                    return
                 left -= 1
                 await self._do_send(hold.command)
+                done += 1
 
         results = await asyncio.gather(
-            *(lane() for _ in range(HOLD_OVERLAP)), return_exceptions=True
+            *(lane(i == 0) for i in range(HOLD_OVERLAP)), return_exceptions=True
         )
         for result in results:
             if isinstance(result, BaseException):

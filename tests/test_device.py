@@ -324,14 +324,24 @@ async def test_hold_jumps_by_ten(rig):
     assert len(bridge.received) % 10 == 0 and 50 <= len(bridge.received) <= 100
 
 
-async def test_slow_retrotink_never_builds_a_backlog(rig):
+async def test_slow_setting_stops_on_release(rig):
     bridge, dev, _ = rig
-    bridge.latency = 0.07
+    bridge.latency = 0.2
     await hold(dev, 3)
     moved = len(bridge.received)
-    await asyncio.sleep(1.5)
-    assert len(bridge.received) - moved <= 10
-    assert len(bridge.received) % 10 == 0
+    assert moved >= 11
+    await asyncio.sleep(2)
+    assert len(bridge.received) - moved <= 2
+
+
+async def test_normal_setting_still_moves_in_whole_jumps(rig):
+    bridge, dev, _ = rig
+    bridge.latency = 0.04
+    for seconds in (0.1, 0.7, 1.3):
+        bridge.received.clear()
+        await hold(dev, seconds)
+        await asyncio.sleep(1)
+        assert len(bridge.received) % 10 == 0 and bridge.received
 
 
 async def test_another_button_cuts_a_jump_short(rig):
