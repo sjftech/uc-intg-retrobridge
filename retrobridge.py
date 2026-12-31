@@ -11,12 +11,19 @@ from typing import Any
 
 import aiohttp
 
+from addresses import Address
+
 _LOG = logging.getLogger(__name__)
 
 API_VERSION = 1
 
 # How long to keep retrying a command the bridge says it did NOT run.
 BUSY_RETRY_S = 2.0
+# How long to keep trying to connect. When the Remote wakes up, its Wi-Fi takes a
+# moment to come back. Only failed connections are retried: nothing was sent then.
+CONNECT_RETRY_S = 2.5
+WAKE_CONNECT_RETRY_S = 10.0
+CONNECT_TIMEOUT_S = 1.0
 # Codes that guarantee the request never ran, so sending it again is safe.
 RETRYABLE = {
     "serial_reserved",
@@ -59,6 +66,7 @@ class RetroBridge:
 
     def __init__(self, host: str):
         self.host = normalise_host(host)
+        self._address = Address(self.host)
         self._session: aiohttp.ClientSession | None = None
         self._client_id: int | None = None
         self._next_id = 1
@@ -67,16 +75,28 @@ class RetroBridge:
         """Release our client slot on the bridge and close the session."""
         if self._client_id is not None:
             try:
-                await self._request("DELETE", f"/clients/{self._client_id}", timeout=2)
+                await self._request(
+                    "DELETE", f"/clients/{self._client_id}", timeout=2, patience_s=0
+                )
             except BridgeError:
                 pass  # The bridge expires idle clients by itself.
             self._client_id = None
         if self._session and not self._session.closed:
             await self._session.close()
+        await self._address.close()
 
-    async def info(self) -> dict[str, Any]:
+    async def info(self, patience_s: float = CONNECT_RETRY_S) -> dict[str, Any]:
         """Identify the bridge and check that we can talk to it."""
-        status, _, body = await self._request("GET", "/info", timeout=5)
+        data = await self._info(patience_s)
+        if not self._address.check(str(data.get("device_id"))):
+            data = await self._info(patience_s)
+            self._address.check(str(data.get("device_id")))
+        return data
+
+    async def _info(self, patience_s: float) -> dict[str, Any]:
+        status, _, body = await self._request(
+            "GET", "/info", timeout=5, patience_s=patience_s
+        )
         data = _json(body)
         if status != 200 or data.get("name") is None:
             raise BridgeError(f"{self.host} is not a Retro-Bridge (HTTP {status})")
@@ -108,6 +128,7 @@ class RetroBridge:
             lambda: f"transactions?request_id={self._take_id()}&{query}",
             data=f"{command}\r\n".encode(),
             timeout=timeout_ms / 1000 + 1.5,
+            patience_s=0 if background else CONNECT_RETRY_S,
         )
         if status == 200:
             return body.decode("utf-8", errors="replace").strip()
@@ -124,6 +145,7 @@ class RetroBridge:
             lambda: f"wake?timeout_ms={timeout_ms}",
             data=b"",
             timeout=timeout_ms / 1000 + 3,
+            patience_s=WAKE_CONNECT_RETRY_S,
         )
         data = _json(body)
         state = data.get("state")
@@ -163,11 +185,11 @@ class RetroBridge:
                 if loop.time() > deadline:
                     raise BridgeBusy("Another app is using the RetroTINK")
                 await asyncio.sleep(0.1)
-                _, _, body = await self._request("GET", lease, timeout=3)
+                _, _, body = await self._request("GET", lease, timeout=3, patience_s=0)
 
             status, _, body = await self._request(
                 "POST", f"{lease}/write?wait_ms=1000",
-                data=f"{command}\r\n".encode(), timeout=4,
+                data=f"{command}\r\n".encode(), timeout=4, patience_s=0,
             )
             if status >= 400:
                 raise BridgeError(f"'{command}' not sent: {_json(body).get('error')}")
@@ -176,7 +198,7 @@ class RetroBridge:
             deadline = loop.time() + 3
             while loop.time() < deadline:
                 status, headers, body = await self._request(
-                    "GET", f"{lease}/read?cursor={cursor}&wait_ms=1000", timeout=4
+                    "GET", f"{lease}/read?cursor={cursor}&wait_ms=1000", timeout=4, patience_s=0
                 )
                 if status >= 400 or headers.get("X-Retro-Bridge-Overflow") == "true":
                     raise BridgeError(f"'{command}': the reply was cut short")
@@ -196,7 +218,9 @@ class RetroBridge:
             raise NoReply(f"No complete reply to '{command}'")
         finally:
             try:
-                await self._request("POST", f"{lease}/release", data=b"", timeout=3)
+                await self._request(
+                    "POST", f"{lease}/release", data=b"", timeout=3, patience_s=0
+                )
             except BridgeError:
                 pass  # It expires by itself.
 
@@ -207,9 +231,9 @@ class RetroBridge:
         self._next_id += 1
         return request_id
 
-    async def _ensure_client(self) -> int:
+    async def _ensure_client(self, patience_s: float) -> int:
         if self._client_id is None:
-            await self.info()
+            await self.info(patience_s)
             status, _, body = await self._request("POST", "/clients", data=b"", timeout=5)
             data = _json(body)
             if not 200 <= status < 300 or "client_id" not in data:
@@ -218,15 +242,18 @@ class RetroBridge:
             self._next_id = 1
         return self._client_id
 
-    async def _client_request(self, make_path, *, data: bytes, timeout: float):
+    async def _client_request(
+        self, make_path, *, data: bytes, timeout: float, patience_s: float = CONNECT_RETRY_S
+    ):
         """POST on behalf of our client, retrying only requests that never ran."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + BUSY_RETRY_S
         renewed = False
         while True:
-            client_id = await self._ensure_client()
+            client_id = await self._ensure_client(patience_s)
             status, headers, body = await self._request(
-                "POST", f"/clients/{client_id}/{make_path()}", data=data, timeout=timeout
+                "POST", f"/clients/{client_id}/{make_path()}",
+                data=data, timeout=timeout, patience_s=patience_s,
             )
             if status < 400:
                 return status, headers, body
@@ -248,7 +275,40 @@ class RetroBridge:
             return status, headers, body
 
     async def _request(
-        self, method: str, path: str, *, data: bytes | None = None, timeout: float
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | None = None,
+        timeout: float,
+        patience_s: float = CONNECT_RETRY_S,
+    ):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + patience_s
+        while True:
+            error: Exception | None = None
+            host = await self._address.get(deadline - loop.time())
+            if host:
+                try:
+                    return await self._send_request(host, method, path, data, timeout)
+                except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as e:
+                    # Never connected, so nothing was sent: safe to try again.
+                    error = e
+                    self._address.failed()
+                except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
+                    raise Unreachable(
+                        f"Lost contact with Retro-Bridge at {self.host}: {e or type(e).__name__}"
+                    ) from e
+            if loop.time() + 0.2 > deadline:
+                if error:
+                    raise Unreachable(
+                        f"Cannot reach Retro-Bridge at {self.host} ({host}): {error}"
+                    ) from error
+                raise Unreachable(f"Cannot reach Retro-Bridge: can't find {self.host}")
+            await asyncio.sleep(0.2)
+
+    async def _send_request(
+        self, host: str, method: str, path: str, data: bytes | None, timeout: float
     ):
         if self._session is None or self._session.closed:
             # The bridge drops idle connections after 2 s; let go of them first
@@ -256,20 +316,14 @@ class RetroBridge:
             self._session = aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(limit=3, keepalive_timeout=1.5)
             )
-        headers = {"Content-Type": "application/octet-stream"} if data else None
-        try:
-            async with self._session.request(
-                method,
-                f"http://{self.host}/api/v1{path}",
-                data=data,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as resp:
-                return resp.status, resp.headers, await resp.read()
-        except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
-            raise Unreachable(
-                f"Cannot reach Retro-Bridge at {self.host}: {e or type(e).__name__}"
-            ) from e
+        async with self._session.request(
+            method,
+            f"http://{host}/api/v1{path}",
+            data=data,
+            headers={"Content-Type": "application/octet-stream"} if data else None,
+            timeout=aiohttp.ClientTimeout(total=timeout, sock_connect=CONNECT_TIMEOUT_S),
+        ) as resp:
+            return resp.status, resp.headers, await resp.read()
 
 
 def _json(body: bytes) -> dict[str, Any]:

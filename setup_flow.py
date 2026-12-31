@@ -204,7 +204,7 @@ class SetupFlow:
             *(
                 _text(
                     FIELDS[device_id],
-                    f"{name}: Retro-Bridge IP address (blank if none)",
+                    f"{name}: Retro-Bridge address (blank if none)",
                     values.hosts.get(device_id, ""),
                 )
                 for device_id, name in DEVICES.items()
@@ -268,7 +268,7 @@ class SetupFlow:
             name = DEVICES[device_id]
             bridge = RetroBridge(host)
             try:
-                info = await bridge.info()
+                info = await bridge.info(patience_s=8)
             except BridgeError as e:
                 _LOG.error("Setup: %s", e)
                 return f"{name}: {e}"

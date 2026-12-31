@@ -6,7 +6,8 @@ from aiohttp import web
 
 
 class FakeBridge:
-    def __init__(self, device_id="aaaa"):
+    def __init__(self, device_id="aaaa", ip="127.0.0.1"):
+        self.ip = ip
         self.device_id = device_id
         self.awake = True
         self.link = True
@@ -38,7 +39,7 @@ class FakeBridge:
         self.created = 0
         self.port = None
 
-    async def start(self):
+    async def start(self, port=0):
         app = web.Application()
         r = app.router
         r.add_get("/api/v1/info", self.info)
@@ -55,7 +56,7 @@ class FakeBridge:
         # The real bridge closes connections after 2 s idle.
         self.runner = web.AppRunner(app, keepalive_timeout=2)
         await self.runner.setup()
-        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        site = web.TCPSite(self.runner, self.ip, port)
         await site.start()
         self.port = site._server.sockets[0].getsockname()[1]
         return self

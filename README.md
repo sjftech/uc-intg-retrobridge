@@ -25,7 +25,8 @@ as a media player, and sensors for each RetroTINK's status, profile and input.
 - RetroTINK-4K firmware 1.80 or later for profiles and consoles
 - Optional: a Games Care RGB Switch on your network
 - Optional: a Denon or Marantz network receiver from 2016 or later (HTTP on port 8080)
-- A fixed IP address (DHCP reservation) for each one is recommended
+- IP addresses or `.local` names both work for the Retro-Bridges. Use an IP address
+  for the switch and the receiver
 
 ## Building
 
@@ -33,8 +34,8 @@ GitHub Actions builds the package for the Remote. Run **Build and Release** from
 the Actions tab, or push a tag to create a release:
 
 ```bash
-git tag v0.6.1
-git push origin v0.6.1
+git tag v0.7.0
+git push origin v0.7.0
 ```
 
 An artifact downloaded from the Actions tab is a `.zip`. Extract it and upload
@@ -108,6 +109,11 @@ integration with separate entities, but the command names are the same.
   remote. A jump that has started is finished when you let go, unless
   it's a setting that the RetroTINK is slow to change. All other buttons,
   up and down included, act once however long you hold them.
+- **Names** such as `rt4kpro.local` are looked up once. The address is remembered,
+  and only looked up again if it stops working. A device ID check makes sure that
+  commands never go to the wrong RetroTINK if addresses change.
+- **Waking up:** a command is kept for up to 2.5 seconds while the Remote's Wi-Fi
+  comes back, and power on or a console for up to 10.
 - **Busy bridge:** if another app is transferring a file, a command is retried
   for up to 2 seconds and then reported as failed.
 
@@ -139,6 +145,7 @@ pytest
 | File | Purpose |
 |---|---|
 | `retrobridge.py` | Retro-Bridge HTTP client |
+| `addresses.py` | Finds devices by name and remembers them |
 | `device.py` | Command queue, state and profiles for one RetroTINK |
 | `scart.py` | Games Care RGB Switch |
 | `denon.py` | Muting the receiver |

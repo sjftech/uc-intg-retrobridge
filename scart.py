@@ -18,6 +18,7 @@ import aiohttp
 _LOG = logging.getLogger(__name__)
 
 ATTEMPTS = 3
+UNREACHABLE_RETRY_S = 8.0  # The Remote's Wi-Fi may still be coming back.
 AUTO = 0  # No forced input. Also turns the LEDs off, so it serves as "off".
 POLL_S = 5.0
 # After we choose Auto, the switch finds a console that is still on by itself.
@@ -27,6 +28,10 @@ AUTO_GRACE_S = 15.0
 
 class ScartError(Exception):
     """The switch did not accept the command."""
+
+
+class Unreachable(ScartError):
+    """The switch did not answer over the network."""
 
 
 @dataclass(frozen=True)
@@ -55,7 +60,7 @@ async def _get(host: str, path: str) -> str:
                     raise ScartError(f"HTTP {resp.status}")
                 return await resp.text(errors="replace")
     except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as e:
-        raise ScartError(f"Cannot reach the SCART switch at {host}") from e
+        raise Unreachable(f"Cannot reach the SCART switch at {host}") from e
 
 
 async def read(host: str) -> State | None:
@@ -118,14 +123,19 @@ class Switch:
 
     async def _force(self, port: int) -> None:
         # Selecting the same input again is harmless, so a miss is retried.
-        for attempt in range(ATTEMPTS):
-            if attempt:
-                await asyncio.sleep(0.3)
+        give_up = self._loop.time() + UNREACHABLE_RETRY_S
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 await _get(self.host, f"/ports?force={port}")
                 return
             except ScartError as e:
-                _LOG.warning("SCART input %d, attempt %d: %s", port, attempt + 1, e)
+                _LOG.warning("SCART input %d, attempt %d: %s", port, attempt, e)
+                waiting = isinstance(e, Unreachable) and self._loop.time() < give_up
+                if attempt >= ATTEMPTS and not waiting:
+                    break
+            await asyncio.sleep(0.3)
         raise ScartError(f"The SCART switch did not select input {port}")
 
     async def _poll(self) -> None:
